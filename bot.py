@@ -35,6 +35,9 @@ STATE_HMAC_KEY = (os.getenv("STATE_HMAC_KEY", "").strip() or GMAIL_APP_PASSWORD)
 STATE_FILE = "state.json"
 QOD_BANK_FILE = "qod_bank.json"
 TZ = ZoneInfo("America/Chicago")
+# How long to hold a weekend-off student's Saturday email waiting for Sunday's PDF
+# (CNATRA has posted Sunday up to ~20 min after Saturday), to send one combined email.
+WEEKEND_HOLD_MINUTES = 90
 
 RANKS = r"(?:CIV|ENS|LTJG|LT|LCDR|CDR|CAPT|Capt|Maj|LtCol|Col|1stLt|2ndLt|2LT|CWO\d|ctr)"
 NAME_PATTERN = rf"[A-Za-z'\-]+,\s*[A-Za-z\.]+,\s*{RANKS}"
@@ -756,6 +759,14 @@ def build_checkered_strip_html() -> str:
     """
 
 
+def cnatra_pdf_url(date_str: str) -> str:
+    return f"https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/!{date_str}!VT-10!Frontpage.pdf"
+
+
+def weekend_pdf_filename(dt: datetime) -> str:
+    return f"VT-10_{dt.strftime('%Y-%m-%d')}_Frontpage.pdf"
+
+
 def build_plain_text_body(
     target_dt: datetime,
     parsed: dict,
@@ -763,8 +774,12 @@ def build_plain_text_body(
     filename: str,
     slot_date_str: str | None = None,
     date_warning: str | None = None,
+    weekend_through_dt: datetime | None = None,
 ) -> str:
+    """weekend_through_dt: set for a combined Sat+Sun 'whole weekend off' email."""
     date_str = target_dt.strftime("%A, %b %d, %Y")
+    if weekend_through_dt:
+        date_str = f"{target_dt.strftime('%A, %b %d')} – {weekend_through_dt.strftime('%A, %b %d, %Y')}"
     pdf_url = (
         f"https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/"
         f"!{slot_date_str or target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
@@ -783,7 +798,9 @@ def build_plain_text_body(
     lines.append("=" * 54)
 
     if not has_events:
-        if is_weekend:
+        if weekend_through_dt:
+            lines.append("\nSTATUS: UNSCHEDULED — Saturday AND Sunday (No phone muster required).")
+        elif is_weekend:
             lines.append("\nSTATUS: UNSCHEDULED — Weekend (No phone muster required).")
         elif status_tag == "PHONE MUSTER":
             lines.append("\nSTATUS: UNSCHEDULED — 0700-0800 Phone Muster required (ASDO 850-452-4669).")
@@ -839,6 +856,11 @@ def build_plain_text_body(
 
     lines.append("\n" + "=" * 54)
     lines.append(f"Attached: {filename}  |  Open Direct CNATRA Link: {pdf_url}")
+    if weekend_through_dt:
+        lines.append(
+            f"Attached: {weekend_pdf_filename(weekend_through_dt)}  |  "
+            f"Open Direct CNATRA Link: {cnatra_pdf_url(weekend_through_dt.strftime('%Y-%m-%d'))}"
+        )
     if SIGNUP_FORM_URL:
         lines.append(f"Manage Subscription (Sign Up / Update / Unsubscribe): {SIGNUP_FORM_URL}")
     lines.append(f"Bot Contact: {GMAIL_USER}")
@@ -853,8 +875,11 @@ def build_html_body(
     filename: str,
     slot_date_str: str | None = None,
     date_warning: str | None = None,
+    weekend_through_dt: datetime | None = None,
 ) -> str:
     date_str = target_dt.strftime("%A, %B %d, %Y")
+    if weekend_through_dt:
+        date_str = f"{target_dt.strftime('%A, %b %d')} – {weekend_through_dt.strftime('%A, %b %d, %Y')}"
     pdf_url = (
         f"https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/"
         f"!{slot_date_str or target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
@@ -911,8 +936,8 @@ def build_html_body(
         if is_weekend:
             cards_html.append(f"""
             <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:20px; text-align:center; color:#334155;">
-              <div style="font-size:16px; font-weight:700; margin-bottom:4px;">Unscheduled — Weekend</div>
-              <div style="font-size:14px; color:#64748b;">No events found for <b>{html.escape(parsed['student_name'])}</b>. Enjoy your weekend!</div>
+              <div style="font-size:16px; font-weight:700; margin-bottom:4px;">Unscheduled — {'Whole Weekend' if weekend_through_dt else 'Weekend'}</div>
+              <div style="font-size:14px; color:#64748b;">No events found for <b>{html.escape(parsed['student_name'])}</b>{' on Saturday or Sunday' if weekend_through_dt else ''}. Enjoy your weekend!</div>
             </div>
             """)
         elif status_tag == "UNSCHEDULED":
@@ -1226,6 +1251,10 @@ def build_html_body(
                 Attached: <b>{html.escape(filename)}</b> &nbsp;|&nbsp;
                 <a href="{pdf_url}" style="color:#005a32; text-decoration:none; font-weight:700;">Open Direct CNATRA Link ↗</a>
               </div>
+              {f"""<div>
+                Attached: <b>{html.escape(weekend_pdf_filename(weekend_through_dt))}</b> &nbsp;|&nbsp;
+                <a href="{cnatra_pdf_url(weekend_through_dt.strftime('%Y-%m-%d'))}" style="color:#005a32; text-decoration:none; font-weight:700;">Open Direct CNATRA Link ↗</a>
+              </div>""" if weekend_through_dt else ""}
               {form_links_html}
               <div style="margin-top:8px; font-size:11.5px; color:#94a3b8;">
                 Bot Contact: <a href="mailto:{html.escape(GMAIL_USER)}" style="color:#64748b; text-decoration:none;">{html.escape(GMAIL_USER)}</a>
@@ -1258,7 +1287,8 @@ def build_diagnostic_recap_email(
     sent_count = sum(1 for r in delivery_results if r["sent"])
     failed_count = sum(1 for r in delivery_results if r["error"])
     skipped_count = sum(1 for r in delivery_results if r.get("skipped_unchanged"))
-    unsent_count = len(delivery_results) - sent_count - failed_count - skipped_count
+    held_count = sum(1 for r in delivery_results if r.get("held"))
+    unsent_count = len(delivery_results) - sent_count - failed_count - skipped_count - held_count
     scheduled_count = sum(
         1 for r in delivery_results if r["status_tag"] not in UNSCHEDULED_STATUSES
     )
@@ -1279,6 +1309,7 @@ def build_diagnostic_recap_email(
         f"VT-10 SkedBot Recap ({target_dt.strftime('%a %m/%d')}): "
         f"{sent_count}/{len(delivery_results)} Sent"
         f"{f' ({skipped_count} Unchanged)' if skipped_count else ''}"
+        f"{f' ({held_count} Held for Sunday)' if held_count else ''}"
         f" | {scheduled_count} Active Events/Watch"
     )
 
@@ -1291,7 +1322,7 @@ def build_diagnostic_recap_email(
         f"Roster CSV Sync:  {'OK' if roster_diag['csv_fetch_ok'] else 'FALLBACK/WARNING'} "
         f"({roster_diag['active_count']} active, {roster_diag['unsubscribed_count']} unsubscribed)",
         f"Delivery Totals:  {sent_count} Sent, {skipped_count} Unchanged (skipped), "
-        f"{unsent_count} Unsent, {failed_count} Failed",
+        f"{held_count} Held for Sunday, {unsent_count} Unsent, {failed_count} Failed",
         f"QOD Bank Matches: {matched_q_count}/{len(active_q_keys)} matched "
         f"{'(Missing: ' + ', '.join(missing_q_keys) + ')' if missing_q_keys else '(100%)'}",
         f"Phone Muster:     {muster_summary}",
@@ -1306,7 +1337,9 @@ def build_diagnostic_recap_email(
             else r["last_name"]
         )
         if r["sent"]:
-            smtp_status = "SENT OK"
+            smtp_status = "SENT OK" + (f" ({r['note']})" if r.get("note") else "")
+        elif r.get("held"):
+            smtp_status = "HELD (waiting for Sunday's PDF to send one weekend email)"
         elif r["error"]:
             smtp_status = f"ERROR: {r['error']}"
         elif r.get("skipped_unchanged"):
@@ -1331,7 +1364,9 @@ def build_diagnostic_recap_email(
             status_badge_color = "#64748b"
 
         if r["sent"]:
-            deliv_badge = '<span style="color:#15803d; font-weight:700;">✓ Sent</span>'
+            deliv_badge = f'<span style="color:#15803d; font-weight:700;">✓ Sent{html.escape(" (" + r["note"] + ")") if r.get("note") else ""}</span>'
+        elif r.get("held"):
+            deliv_badge = '<span style="color:#7c3aed; font-weight:700;">⏸ Held for Sunday</span>'
         elif r["error"]:
             deliv_badge = f'<span style="color:#dc2626; font-weight:700;">✗ {html.escape(str(r["error"]))}</span>'
         elif r.get("skipped_unchanged"):
@@ -1426,7 +1461,7 @@ def build_diagnostic_recap_email(
               <tr>
                 <td style="color:#64748b; font-weight:600;">Delivery Totals</td>
                 <td style="color:#0f172a;">
-                  <b>{sent_count} Sent</b>, {skipped_count} Unchanged (skipped), {unsent_count} Unsent, {failed_count} Failed &nbsp;|&nbsp;
+                  <b>{sent_count} Sent</b>, {skipped_count} Unchanged (skipped), {held_count} Held, {unsent_count} Unsent, {failed_count} Failed &nbsp;|&nbsp;
                   <b>{scheduled_count} Active Events/Watch</b>, {len(delivery_results) - scheduled_count} Unscheduled
                 </td>
               </tr>
@@ -1467,6 +1502,7 @@ def build_email_message(
     html_body: str,
     pdf_bytes: bytes | None = None,
     filename: str | None = None,
+    extra_attachments: list[tuple[bytes, str]] = (),
 ) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -1482,6 +1518,8 @@ def build_email_message(
             subtype="pdf",
             filename=filename,
         )
+    for extra_bytes, extra_name in extra_attachments:
+        msg.add_attachment(extra_bytes, maintype="application", subtype="pdf", filename=extra_name)
     return msg
 
 
@@ -1537,6 +1575,7 @@ def main():
             fetched.append((slot_dt, pdf_bytes))
     slots_with_pdf = {slot_dt.strftime("%Y-%m-%d") for slot_dt, _ in fetched}
 
+    jobs = []
     for slot_dt, pdf_bytes in fetched:
         slot_str = slot_dt.strftime("%Y-%m-%d")
         pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
@@ -1578,17 +1617,103 @@ def main():
         date_str = target_dt.strftime("%Y-%m-%d")
         previous_hash, prev_fingerprints = get_date_state(state, date_str)
 
-        if previous_hash == pdf_hash and not is_manual_test and not force_diagnostic:
+        date_entry = state.get(date_str)
+        held_since = date_entry.get("held_since") if isinstance(date_entry, dict) else None
+        reprocess = previous_hash == pdf_hash
+        if reprocess and not held_since and not is_manual_test and not force_diagnostic:
             print(f"[{date_str}] Already processed and unchanged (hash match). Skipping.")
             continue
 
-        is_update = (previous_hash is not None) and (previous_hash != pdf_hash)
         extracted_pdf = extract_pdf_lines(pdf_bytes, qod_bank)
-        filename = f"VT-10_{date_str}_Frontpage.pdf"
+        is_weekend = target_dt.weekday() >= 5
+        students = {}
+        for student in roster:
+            parsed = parse_student_schedule(extracted_pdf, student["last_name"], student.get("first_name", ""))
+            skey = student_state_key(student["last_name"], student.get("first_name", ""))
+            fingerprint = student_schedule_fingerprint(parsed)
+            students[skey] = {
+                "parsed": parsed,
+                "status_tag": determine_schedule_status(parsed, is_weekend),
+                "fingerprint": fingerprint,
+                # No prior fingerprint (new subscriber, failed send, legacy state) -> treated as changed
+                "unchanged": prev_fingerprints.get(skey) == fingerprint,
+            }
+        jobs.append({
+            "slot_str": slot_str,
+            "target_dt": target_dt,
+            "date_str": date_str,
+            "pdf_bytes": pdf_bytes,
+            "pdf_hash": pdf_hash,
+            "extracted_pdf": extracted_pdf,
+            "is_update": (previous_hash is not None) and not reprocess,
+            "reprocess": reprocess,
+            "held_since": held_since,
+            "date_warning": date_warning,
+            "filename": f"VT-10_{date_str}_Frontpage.pdf",
+            "prev_fingerprints": prev_fingerprints,
+            # Carry forward prior fingerprints; only overwritten after a successful send so
+            # failed sends / skipped students keep comparing against what they last received.
+            "new_fingerprints": dict(prev_fingerprints),
+            "students": students,
+            "decisions": {},        # skey -> "combine" | "hold" | "combined"
+            "combined_sent": set(),  # skeys whose Sunday was delivered in Saturday's combined email
+        })
+
+    # WEEKEND COMBINING: a student unscheduled on both Saturday and Sunday gets ONE email
+    # covering the whole weekend instead of two. Sunday's PDF is sometimes posted ~20 min
+    # after Saturday's, so those students' Saturday email is briefly held to wait for it.
+    if not is_manual_test and not force_diagnostic:
+        jobs_by_date = {j["date_str"]: j for j in jobs if not j["date_warning"]}
+        target_date_strs = {d.strftime("%Y-%m-%d") for d in target_dates}
+        for sat_job in [j for j in jobs_by_date.values() if j["target_dt"].weekday() == 5]:
+            sun_dt = sat_job["target_dt"] + timedelta(days=1)
+            sun_str = sun_dt.strftime("%Y-%m-%d")
+            sun_job = jobs_by_date.get(sun_str)
+            sat_job["sun_job"] = sun_job
+            # Only wait for a Sunday that is still expected and has never been processed
+            first_held = (
+                datetime.fromisoformat(sat_job["held_since"]) if sat_job["held_since"] else now
+            )
+            hold_deadline = min(
+                first_held + timedelta(minutes=WEEKEND_HOLD_MINUTES),
+                sat_job["target_dt"].replace(hour=4, minute=0),  # before Saturday's runs stop fetching it
+            )
+            can_hold = (
+                sun_job is None
+                and sun_str in target_date_strs
+                and sun_str not in state
+                and now < hold_deadline
+            )
+            for skey, sat_info in sat_job["students"].items():
+                if sat_info["unchanged"] or sat_info["status_tag"] != "WEEKEND OFF":
+                    continue
+                if sun_job is not None:
+                    sun_info = sun_job["students"][skey]
+                    if not sun_info["unchanged"] and sun_info["status_tag"] == "WEEKEND OFF":
+                        sat_job["decisions"][skey] = "combine"
+                        sun_job["decisions"][skey] = "combined"
+                elif can_hold:
+                    sat_job["decisions"][skey] = "hold"
+            if "hold" in sat_job["decisions"].values():
+                sat_job["held_since"] = first_held.isoformat()
+                print(f"[{sat_job['date_str']}] Holding weekend-off students until Sunday's PDF posts "
+                      f"(up to {hold_deadline.strftime('%H:%M')}).")
+            else:
+                sat_job["held_since"] = None
+
+    for job in jobs:
+        slot_str = job["slot_str"]
+        target_dt = job["target_dt"]
+        date_str = job["date_str"]
+        pdf_bytes = job["pdf_bytes"]
+        pdf_hash = job["pdf_hash"]
+        extracted_pdf = job["extracted_pdf"]
+        is_update = job["is_update"]
+        date_warning = job["date_warning"]
+        filename = job["filename"]
+        new_fingerprints = job["new_fingerprints"]
+        sun_job = job.get("sun_job")
         delivery_results = []
-        # Carry forward prior fingerprints; only overwritten after a successful send so
-        # failed sends / skipped students keep comparing against what they last received.
-        new_fingerprints = dict(prev_fingerprints)
 
         # Anything that fails here must NOT prevent state.json from being saved below,
         # otherwise the next run would treat the PDF as new and re-email every student.
@@ -1602,13 +1727,13 @@ def main():
                     first_name = student.get("first_name", "")
                     first_initial = student.get("first_initial", "")
 
-                    parsed = parse_student_schedule(extracted_pdf, last_name, first_name)
-                    is_weekend = target_dt.weekday() >= 5
-                    status_tag = determine_schedule_status(parsed, is_weekend)
                     skey = student_state_key(last_name, first_name)
-                    fingerprint = student_schedule_fingerprint(parsed)
-                    # No prior fingerprint (new subscriber, failed send, legacy state) -> treated as changed
-                    unchanged = prev_fingerprints.get(skey) == fingerprint
+                    info = job["students"][skey]
+                    parsed = info["parsed"]
+                    status_tag = info["status_tag"]
+                    fingerprint = info["fingerprint"]
+                    unchanged = info["unchanged"]
+                    decision = job["decisions"].get(skey)
 
                     # Default state is UNSENT (sent: False)
                     result_entry = {
@@ -1622,6 +1747,8 @@ def main():
                         "error": None,
                         "unchanged": unchanged,
                         "skipped_unchanged": False,
+                        "held": False,
+                        "note": None,
                     }
 
                     # In forced diagnostic mode, skip sending so "sent" remains False
@@ -1637,31 +1764,55 @@ def main():
                         delivery_results.append(result_entry)
                         continue
 
+                    # Weekend off on Saturday; waiting to see if Sunday is off too
+                    if decision == "hold":
+                        result_entry["held"] = True
+                        print(f"[{date_str}] Held ({idx}/{len(roster)}) — waiting for Sunday — Status: {status_tag}")
+                        delivery_results.append(result_entry)
+                        continue
+
+                    # Sunday already delivered in Saturday's combined weekend email
+                    if decision == "combined" and skey in job["combined_sent"]:
+                        result_entry["sent"] = True
+                        result_entry["note"] = "in combined weekend email"
+                        new_fingerprints[skey] = fingerprint
+                        print(f"[{date_str}] Covered by weekend email ({idx}/{len(roster)}) — Status: {status_tag}")
+                        delivery_results.append(result_entry)
+                        continue
+
+                    combine = decision == "combine"
+                    weekend_through_dt = sun_job["target_dt"] if combine else None
                     recipient_email = GMAIL_USER if is_manual_test else student["email"]
                     result_entry["email"] = recipient_email
-                    prefix = "[TEST -> SkedBot Inbox] " if is_manual_test else ("[UPDATED] " if is_update else "")
+                    any_update = is_update or (combine and sun_job["is_update"])
+                    prefix = "[TEST -> SkedBot Inbox] " if is_manual_test else ("[UPDATED] " if any_update else "")
                     if date_warning:
                         prefix += "[DATE CHECK] "
-                    subject = (
-                        f"{prefix}VT-10 Sked ({target_dt.strftime('%a %m/%d')} - "
-                        f"{last_name}): {status_tag}"
-                    )
+                    day_label = target_dt.strftime('%a %m/%d')
+                    if combine:
+                        day_label += f" & {weekend_through_dt.strftime('%a %m/%d')}"
+                    subject = f"{prefix}VT-10 Sked ({day_label} - {last_name}): {status_tag}"
 
                     plain_body = build_plain_text_body(
-                        target_dt, parsed, is_update, filename, slot_str, date_warning
+                        target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
                     )
                     html_body = build_html_body(
-                        target_dt, parsed, is_update, filename, slot_str, date_warning
+                        target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
                     )
+                    extra = [(sun_job["pdf_bytes"], sun_job["filename"])] if combine else []
 
                     try:
                         msg = build_email_message(
-                            recipient_email, subject, plain_body, html_body, pdf_bytes, filename
+                            recipient_email, subject, plain_body, html_body, pdf_bytes, filename, extra
                         )
                         smtp.send_message(msg)
                         result_entry["sent"] = True  # Only flips to True after actual SMTP send
                         new_fingerprints[skey] = fingerprint
-                        print(f"[{date_str}] Sent schedule email ({idx}/{len(roster)}) — Status: {status_tag}")
+                        if combine:
+                            result_entry["note"] = "combined Sat+Sun weekend email"
+                            sun_job["combined_sent"].add(skey)
+                            sun_job["new_fingerprints"][skey] = sun_job["students"][skey]["fingerprint"]
+                        print(f"[{date_str}] Sent {'weekend ' if combine else ''}schedule email ({idx}/{len(roster)}) — Status: {status_tag}")
                     except Exception as e:
                         result_entry["error"] = str(e)  # full detail goes only to the private diagnostic email
                         # Log only the exception type: SMTP errors can echo the recipient address
@@ -1671,8 +1822,10 @@ def main():
 
                 students_loop_completed = True
 
-                # Send Diagnostic Recap to SkedBot inbox on normal daily runs OR when force_diagnostic is True
-                if not is_manual_test or force_diagnostic:
+                # Send Diagnostic Recap to SkedBot inbox on normal daily runs OR when force_diagnostic is True.
+                # Re-checks of a held Saturday that send nothing new don't need another recap.
+                quiet_recheck = job["reprocess"] and not force_diagnostic and not any(r["sent"] or r["error"] for r in delivery_results)
+                if (not is_manual_test or force_diagnostic) and not quiet_recheck:
                     diag_subj, diag_plain, diag_html = build_diagnostic_recap_email(
                         now=now,
                         target_dt=target_dt,
@@ -1708,6 +1861,9 @@ def main():
         any_sent = any(r["sent"] for r in delivery_results)
         if not is_manual_test and not force_diagnostic and (students_loop_completed or any_sent):
             state[date_str] = {"pdf_hash": pdf_hash, "students": new_fingerprints}
+            if job["held_since"]:
+                # Some students are still held: re-check this PDF next run even though its hash matches
+                state[date_str]["held_since"] = job["held_since"]
             if date_warning:
                 # Remember the misfiled PDF on its slot (without touching that day's real
                 # record) so it isn't re-sent every run while it sits in the wrong slot.
@@ -1717,6 +1873,11 @@ def main():
                 )
                 slot_entry["misfiled_hash"] = pdf_hash
                 state[slot_str] = slot_entry
+            state_modified = True
+        elif job["combined_sent"] and not is_manual_test and not force_diagnostic:
+            # This day's own loop failed, but some students already got it in the weekend email.
+            # Save their fingerprints (no pdf_hash) so the next run emails only everyone else.
+            state[date_str] = {"students": new_fingerprints}
             state_modified = True
 
     # Fallback if force_diagnostic was triggered without a test_date and tomorrow's PDF isn't posted yet
