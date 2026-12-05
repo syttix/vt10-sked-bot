@@ -317,6 +317,35 @@ def fetch_valid_pdf(date_str: str) -> bytes | None:
     return resp.content
 
 
+SCHEDULE_DATE_RE = re.compile(
+    r"\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s*(\d{1,2})-([A-Za-z]{3})-(\d{4})\b"
+)
+
+
+def extract_schedule_date(pdf_bytes: bytes) -> datetime | None:
+    """
+    Reads the date printed in the schedule header (e.g. "Thursday, 15-Oct-2026").
+    Returns None if it can't be found or is internally inconsistent (weekday doesn't
+    match the date), in which case callers fall back to the URL slot date.
+    """
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        first_page_text = doc[0].get_text("text") if doc.page_count else ""
+    except Exception:
+        return None
+    m = SCHEDULE_DATE_RE.search(first_page_text)
+    if not m:
+        return None
+    weekday_name, day, mon, year = m.groups()
+    try:
+        dt = datetime.strptime(f"{day}-{mon.title()}-{year}", "%d-%b-%Y").replace(tzinfo=TZ)
+    except ValueError:
+        return None
+    if dt.strftime("%A") != weekday_name:
+        return None
+    return dt
+
+
 def parse_questions_of_the_day(page1_text: str) -> dict:
     questions = {"EOD": "N/A", "IOD": "N/A", "QOD": "N/A", "SOP": "N/A", "WOD": "N/A"}
 
@@ -727,17 +756,26 @@ def build_checkered_strip_html() -> str:
     """
 
 
-def build_plain_text_body(target_dt: datetime, parsed: dict, is_update: bool, filename: str) -> str:
+def build_plain_text_body(
+    target_dt: datetime,
+    parsed: dict,
+    is_update: bool,
+    filename: str,
+    slot_date_str: str | None = None,
+    date_warning: str | None = None,
+) -> str:
     date_str = target_dt.strftime("%A, %b %d, %Y")
     pdf_url = (
         f"https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/"
-        f"!{target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
+        f"!{slot_date_str or target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
     )
     is_weekend = target_dt.weekday() >= 5
     status_tag = determine_schedule_status(parsed, is_weekend)
     has_events = status_tag not in UNSCHEDULED_STATUSES
 
     lines = []
+    if date_warning:
+        lines.append(f"⚠️ DATE CHECK: {date_warning}\n")
     if is_update:
         lines.append("SCHEDULE UPDATE DETECTED (Revised PDF posted — your schedule changed)\n")
 
@@ -808,11 +846,18 @@ def build_plain_text_body(target_dt: datetime, parsed: dict, is_update: bool, fi
     return "\n".join(lines)
 
 
-def build_html_body(target_dt: datetime, parsed: dict, is_update: bool, filename: str) -> str:
+def build_html_body(
+    target_dt: datetime,
+    parsed: dict,
+    is_update: bool,
+    filename: str,
+    slot_date_str: str | None = None,
+    date_warning: str | None = None,
+) -> str:
     date_str = target_dt.strftime("%A, %B %d, %Y")
     pdf_url = (
         f"https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/"
-        f"!{target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
+        f"!{slot_date_str or target_dt.strftime('%Y-%m-%d')}!VT-10!Frontpage.pdf"
     )
     is_weekend = target_dt.weekday() >= 5
     status_tag = determine_schedule_status(parsed, is_weekend)
@@ -852,6 +897,13 @@ def build_html_body(target_dt: datetime, parsed: dict, is_update: bool, filename
           SCHEDULE UPDATE DETECTED — A revised PDF was posted to CNATRA and your schedule changed.
         </div>
         """
+
+    if date_warning:
+        update_banner = f"""
+        <div style="background-color:#fffbeb; border-left:4px solid #d97706; padding:12px 16px; margin-bottom:16px; border-radius:6px; color:#92400e; font-size:14px; font-weight:600;">
+          ⚠️ DATE CHECK — {html.escape(date_warning)}
+        </div>
+        """ + update_banner
 
     cards_html = []
 
@@ -1198,6 +1250,7 @@ def build_diagnostic_recap_email(
     extracted_pdf: dict,
     roster_diag: dict,
     delivery_results: list[dict],
+    date_warning: str | None = None,
 ) -> tuple[str, str, str]:
     date_code = target_dt.strftime("%Y-%m-%d")
     date_pretty = target_dt.strftime("%a %m/%d/%Y")
@@ -1222,7 +1275,8 @@ def build_diagnostic_recap_email(
     )
 
     subject = (
-        f"[DIAGNOSTIC] VT-10 SkedBot Recap ({target_dt.strftime('%a %m/%d')}): "
+        f"[DIAGNOSTIC] {'[DATE MISMATCH] ' if date_warning else ''}"
+        f"VT-10 SkedBot Recap ({target_dt.strftime('%a %m/%d')}): "
         f"{sent_count}/{len(delivery_results)} Sent"
         f"{f' ({skipped_count} Unchanged)' if skipped_count else ''}"
         f" | {scheduled_count} Active Events/Watch"
@@ -1241,6 +1295,7 @@ def build_diagnostic_recap_email(
         f"QOD Bank Matches: {matched_q_count}/{len(active_q_keys)} matched "
         f"{'(Missing: ' + ', '.join(missing_q_keys) + ')' if missing_q_keys else '(100%)'}",
         f"Phone Muster:     {muster_summary}",
+        f"Date Check:       {('MISMATCH — ' + date_warning) if date_warning else 'OK (PDF date matches URL slot)'}",
         "\nRECIPIENT BREAKDOWN:",
         "-" * 60,
     ]
@@ -1342,6 +1397,7 @@ def build_diagnostic_recap_email(
               Schedule Target: {html.escape(date_pretty)} ({'Revised Update' if is_update else 'Initial Release'})
             </div>
           </div>
+          {f'<div style="background:#fffbeb; border-bottom:2px solid #d97706; color:#92400e; padding:10px 20px; font-size:13px; font-weight:700;">⚠️ DATE MISMATCH — {html.escape(date_warning)}</div>' if date_warning else ''}
 
           <div style="padding:18px 20px;">
             <table width="100%" cellpadding="6" cellspacing="0" border="0" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; font-size:13px; margin-bottom:18px;">
@@ -1472,14 +1528,54 @@ def main():
     diagnostic_sent = False
     run_had_errors = False
 
-    for target_dt in target_dates:
-        date_str = target_dt.strftime("%Y-%m-%d")
-        pdf_bytes = fetch_valid_pdf(date_str)
+    # Fetch every slot up front so a misfiled PDF can be checked against the slot it
+    # actually belongs in before anything is emailed.
+    fetched = []
+    for slot_dt in target_dates:
+        pdf_bytes = fetch_valid_pdf(slot_dt.strftime("%Y-%m-%d"))
+        if pdf_bytes is not None:
+            fetched.append((slot_dt, pdf_bytes))
+    slots_with_pdf = {slot_dt.strftime("%Y-%m-%d") for slot_dt, _ in fetched}
 
-        if pdf_bytes is None:
-            continue
-
+    for slot_dt, pdf_bytes in fetched:
+        slot_str = slot_dt.strftime("%Y-%m-%d")
         pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+
+        # SANITY CHECK: does the date printed on the schedule match the URL slot it was posted in?
+        # Schedulers have uploaded e.g. Monday's schedule into Saturday's slot; in that case the
+        # schedule is sent as the day printed on it, with a warning.
+        target_dt = slot_dt
+        date_warning = None
+        printed_dt = extract_schedule_date(pdf_bytes)
+        if printed_dt is None:
+            print(f"[{slot_str}] WARNING: could not read the schedule date from the PDF; trusting the URL slot.")
+        elif printed_dt.date() != slot_dt.date():
+            printed_str = printed_dt.strftime("%Y-%m-%d")
+            slot_entry = state.get(slot_str)
+            if isinstance(slot_entry, dict) and pdf_hash == slot_entry.get("misfiled_hash") \
+                    and not is_manual_test and not force_diagnostic:
+                print(f"[{slot_str}] Misfiled {printed_str} schedule already handled. Skipping.")
+                continue
+            print(f"[{slot_str}] DATE MISMATCH: PDF in the {slot_dt.strftime('%a %m/%d')} slot is "
+                  f"dated {printed_dt.strftime('%a %m/%d')}.")
+            if printed_str in slots_with_pdf:
+                # The correct slot has its own PDF this run; that one is authoritative.
+                print(f"[{slot_str}] The {printed_str} slot has its own PDF; ignoring the misfiled copy.")
+                continue
+            if printed_dt.date() < now.date():
+                print(f"[{slot_str}] Misfiled schedule is for a past date ({printed_str}); not emailing it.")
+                continue
+            target_dt = printed_dt
+            date_warning = (
+                f"This schedule was posted in CNATRA's slot for "
+                f"{slot_dt.strftime('%A, %b %d')}, but the PDF itself is dated "
+                f"{printed_dt.strftime('%A, %b %d')}. It is being sent as "
+                f"{printed_dt.strftime('%A, %b %d')}. The schedule for "
+                f"{slot_dt.strftime('%A, %b %d')} may be missing or not yet posted. "
+                f"Verify on CNATRA before relying on it."
+            )
+
+        date_str = target_dt.strftime("%Y-%m-%d")
         previous_hash, prev_fingerprints = get_date_state(state, date_str)
 
         if previous_hash == pdf_hash and not is_manual_test and not force_diagnostic:
@@ -1544,13 +1640,19 @@ def main():
                     recipient_email = GMAIL_USER if is_manual_test else student["email"]
                     result_entry["email"] = recipient_email
                     prefix = "[TEST -> SkedBot Inbox] " if is_manual_test else ("[UPDATED] " if is_update else "")
+                    if date_warning:
+                        prefix += "[DATE CHECK] "
                     subject = (
                         f"{prefix}VT-10 Sked ({target_dt.strftime('%a %m/%d')} - "
                         f"{last_name}): {status_tag}"
                     )
 
-                    plain_body = build_plain_text_body(target_dt, parsed, is_update, filename)
-                    html_body = build_html_body(target_dt, parsed, is_update, filename)
+                    plain_body = build_plain_text_body(
+                        target_dt, parsed, is_update, filename, slot_str, date_warning
+                    )
+                    html_body = build_html_body(
+                        target_dt, parsed, is_update, filename, slot_str, date_warning
+                    )
 
                     try:
                         msg = build_email_message(
@@ -1581,6 +1683,7 @@ def main():
                         extracted_pdf=extracted_pdf,
                         roster_diag=roster_diag,
                         delivery_results=delivery_results,
+                        date_warning=date_warning,
                     )
                     if force_diagnostic:
                         diag_subj = f"[FORCED DIAGNOSTIC] {diag_subj.removeprefix('[DIAGNOSTIC] ')}"
@@ -1605,6 +1708,15 @@ def main():
         any_sent = any(r["sent"] for r in delivery_results)
         if not is_manual_test and not force_diagnostic and (students_loop_completed or any_sent):
             state[date_str] = {"pdf_hash": pdf_hash, "students": new_fingerprints}
+            if date_warning:
+                # Remember the misfiled PDF on its slot (without touching that day's real
+                # record) so it isn't re-sent every run while it sits in the wrong slot.
+                slot_entry = state.get(slot_str)
+                slot_entry = dict(slot_entry) if isinstance(slot_entry, dict) else (
+                    {"pdf_hash": slot_entry, "students": {}} if isinstance(slot_entry, str) else {}
+                )
+                slot_entry["misfiled_hash"] = pdf_hash
+                state[slot_str] = slot_entry
             state_modified = True
 
     # Fallback if force_diagnostic was triggered without a test_date and tomorrow's PDF isn't posted yet
