@@ -244,46 +244,67 @@ def normalize_q_text(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+QOD_STOPWORDS = frozenset(
+    "A AN THE OF TO IS ARE AND OR IN ON FOR WITH AT BY BE WHAT WHEN WHICH HOW WHO WHERE "
+    "SHALL MUST MAY CAN DOES DO IF THIS THAT AS IT ITS FROM".split()
+)
+# Publication names in a question ("OPNAVINST 3710", "CNAF M 3710.7"), not part of what's asked
+QOD_PUB_WORD_RE = re.compile(r"^(?:\w*INST|OPNAV\w*|CNAF|NATOPS|FTI)$")
+# Trailing reference tags: "(TRARONTENINST 3710.1)", "(APPROACH PLATE LEGEND)". Parentheticals
+# that change the question, like "(SUFFICIENT RUNWAY REMAINING STRAIGHT AHEAD)", are kept.
+QOD_REF_TAG_RE = re.compile(r"\s*\((?=[^()]*(?:INST|NATOPS|FTI|OPNAV|CNAF|LEGEND|PLATE|\d))[^()]*\)\s*$", re.IGNORECASE)
+
+
+def qod_content_words(text: str) -> list[str]:
+    t = text.strip()
+    while QOD_REF_TAG_RE.search(t):
+        t = QOD_REF_TAG_RE.sub("", t)
+    words = []
+    skip_numbers = False
+    for w in normalize_q_text(t).split():
+        if QOD_PUB_WORD_RE.match(w):
+            skip_numbers = True
+            continue
+        if skip_numbers and w.isdigit():
+            continue
+        skip_numbers = False
+        if w not in QOD_STOPWORDS:
+            words.append(w)
+    return words
+
+
+def _qod_words_match(a: str, b: str) -> bool:
+    # Tolerates a typo in a longer word, never in short ones/acronyms (MRA vs MSA)
+    return a == b or (len(a) > 3 and len(b) > 3 and SequenceMatcher(None, a, b).ratio() >= 0.8)
+
+
 def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str | None:
+    """
+    Finds the bank answer for a Question of the Day. Every meaningful word of the question
+    must appear in the bank question and vice versa (ignoring filler words, punctuation,
+    reference tags and small typos), so near-identical but different questions such as
+    TIRE vs ENGINE FAILURE DURING TAKEOFF, or MINIMUM vs EMERGENCY FUEL, never borrow each
+    other's answer. Only the same category is searched. No answer beats a wrong one.
+    """
     if not question_text or question_text.upper() in ("N/A", "NONE", "-"):
         return None
-
-    norm_q = normalize_q_text(question_text)
-    if not norm_q:
+    q_words = qod_content_words(question_text)
+    if not q_words:
         return None
-
-    # Same category only: matching across categories put e.g. the WOD "ACTION" definition
-    # under a QOD that merely contained the word ACTION.
-    candidates = list(qod_bank.get(category, []))
 
     best_answer = None
     best_score = 0.0
-    q_tokens = set(norm_q.split())
-
-    for item in candidates:
-        norm_cand = normalize_q_text(item["q"])
-        if not norm_cand:
+    for item in qod_bank.get(category, []):
+        c_words = qod_content_words(item["q"])
+        if not c_words:
             continue
-
-        if norm_q == norm_cand:
-            return item["a"]
-        if len(norm_cand) >= 4 and (norm_cand in norm_q or norm_q in norm_cand):
-            score = 0.92
-        else:
-            seq_ratio = SequenceMatcher(None, norm_q, norm_cand).ratio()
-            cand_tokens = set(norm_cand.split())
-            overlap = (
-                len(q_tokens & cand_tokens) / max(len(q_tokens), len(cand_tokens))
-                if q_tokens and cand_tokens
-                else 0.0
-            )
-            score = max(seq_ratio, overlap * 0.95)
-
-        if score > best_score:
-            best_score = score
-            best_answer = item["a"]
-
-    return best_answer if best_score >= 0.58 else None
+        if all(any(_qod_words_match(w, c) for c in c_words) for w in q_words) and all(
+            any(_qod_words_match(w, c) for w in q_words) for c in c_words
+        ):
+            score = SequenceMatcher(None, " ".join(q_words), " ".join(c_words)).ratio()
+            if score > best_score:
+                best_score, best_answer = score, item["a"]
+    return best_answer
 
 
 def is_simulator_event(device: str, event_code: str) -> bool:

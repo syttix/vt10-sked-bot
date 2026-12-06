@@ -317,7 +317,6 @@
     { "q": "HOSTILE", "a": "Contact positively identified as enemy IAW command ROE." },
     { "q": "KNOCK-IT-OFF", "a": "Directive to cease maneuvering immediately when safety of flight is a factor." },
     { "q": "NEUTRAL", "a": "Contact identified as neither foe nor ally." },
-    { "q": "F", "a": "Sighting of a confirmed target." },
     { "q": "UNABLE", "a": "Cannot comply as requested or directed." },
     { "q": "VISUAL", "a": "Sighting of a friendly aircraft or ground position (opposite of BLIND)." },
     { "q": "ACTION", "a": "Directive to initiate a briefed attack sequence or maneuver." },
