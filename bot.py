@@ -245,9 +245,17 @@ def normalize_q_text(text: str) -> str:
 
 
 QOD_STOPWORDS = frozenset(
-    "A AN THE OF TO IS ARE AND OR IN ON FOR WITH AT BY BE WHAT WHEN WHICH HOW WHO WHERE "
+    "A AN THE OF IS ARE AND OR FOR WITH AT BY BE WHAT WHEN WHICH HOW WHO WHERE "
     "SHALL MUST MAY CAN DOES DO IF THIS THAT AS IT ITS FROM".split()
+)  # TO / ON / IN are kept: "FLAPS TO", "PMU ON" mean something
+# Words that flip a question's meaning; never allowed to be the one differing word
+QOD_CRITICAL_WORDS = frozenset(
+    "NOT NO NEVER MINIMUM MAXIMUM MIN MAX ABOVE BELOW BEFORE AFTER PRIOR DURING LEFT RIGHT "
+    "ON OFF IN OUT TO FAIL FAILURE EMERGENCY LOW HIGH".split()
 )
+# Near-match: long questions may differ by one ordinary word (a bank entry worded slightly
+# differently from the PDF). Tested leave-one-out over the bank with zero wrong answers.
+QOD_NEAR_MATCH_MIN_WORDS = 5
 # Publication names in a question ("OPNAVINST 3710", "CNAF M 3710.7"), not part of what's asked
 QOD_PUB_WORD_RE = re.compile(r"^(?:\w*INST|OPNAV\w*|CNAF|NATOPS|FTI)$")
 # Trailing reference tags: "(TRARONTENINST 3710.1)", "(APPROACH PLATE LEGEND)". Parentheticals
@@ -280,11 +288,14 @@ def _qod_words_match(a: str, b: str) -> bool:
 
 def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str | None:
     """
-    Finds the bank answer for a Question of the Day. Every meaningful word of the question
-    must appear in the bank question and vice versa (ignoring filler words, punctuation,
-    reference tags and small typos), so near-identical but different questions such as
-    TIRE vs ENGINE FAILURE DURING TAKEOFF, or MINIMUM vs EMERGENCY FUEL, never borrow each
-    other's answer. Only the same category is searched. No answer beats a wrong one.
+    Finds the bank answer for a Question of the Day, searching only the same category.
+    No answer beats a wrong one, so:
+    - Exact: every meaningful word of the question appears in the bank question and vice
+      versa (ignoring filler words, punctuation, reference tags and small typos in longer
+      words). TIRE vs ENGINE FAILURE DURING TAKEOFF never borrow each other's answer.
+    - Near: a question of 5+ meaningful words may differ by ONE ordinary word on each side,
+      never a meaning-flipping word (NOT, MINIMUM, ON/OFF, ...) or a number, and only if
+      exactly one bank question qualifies.
     """
     if not question_text or question_text.upper() in ("N/A", "NONE", "-"):
         return None
@@ -292,19 +303,34 @@ def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str 
     if not q_words:
         return None
 
-    best_answer = None
-    best_score = 0.0
+    near = []
     for item in qod_bank.get(category, []):
         c_words = qod_content_words(item["q"])
         if not c_words:
             continue
-        if all(any(_qod_words_match(w, c) for c in c_words) for w in q_words) and all(
-            any(_qod_words_match(w, c) for w in q_words) for c in c_words
+        q_unmatched = [w for w in q_words if not any(_qod_words_match(w, c) for c in c_words)]
+        c_unmatched = [c for c in c_words if not any(_qod_words_match(w, c) for w in q_words)]
+        if not q_unmatched and not c_unmatched:
+            return item["a"]
+        if (
+            min(len(q_words), len(c_words)) >= QOD_NEAR_MATCH_MIN_WORDS
+            and len(q_unmatched) <= 1 and len(c_unmatched) <= 1
+            and not any(w in QOD_CRITICAL_WORDS or any(ch.isdigit() for ch in w)
+                        for w in q_unmatched + c_unmatched)
         ):
-            score = SequenceMatcher(None, " ".join(q_words), " ".join(c_words)).ratio()
-            if score > best_score:
-                best_score, best_answer = score, item["a"]
-    return best_answer
+            near.append(item["a"])
+    return near[0] if len(set(near)) == 1 else None
+
+
+def closest_bank_question(category: str, question_text: str, qod_bank: dict) -> str | None:
+    """For the diagnostic recap only: the most similar bank question, as a hint for the bank."""
+    norm_q = normalize_q_text(question_text or "")
+    scored = [
+        (SequenceMatcher(None, norm_q, normalize_q_text(i["q"])).ratio(), i["q"])
+        for i in qod_bank.get(category, [])
+    ]
+    score, q = max(scored, default=(0.0, None))
+    return q if score >= 0.5 else None
 
 
 def is_simulator_event(device: str, event_code: str) -> bool:
@@ -625,6 +651,12 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
         key: lookup_qod_answer(key, q_text, qod_bank)
         for key, q_text in questions.items()
     }
+    # Hint for the diagnostic recap when a question has no answer (never shown to students)
+    closest_bank_q = {
+        key: closest_bank_question(key, q_text, qod_bank)
+        for key, q_text in questions.items()
+        if q_text != "N/A" and not answers[key]
+    }
 
     pages_logical_lines = []
     ground_rows = []
@@ -703,6 +735,7 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
         "phone_muster_required": bool(muster_lines),
         "muster_lines": muster_lines,
         "unscheduled_tasking": unscheduled_tasking,
+        "closest_bank_q": closest_bank_q,
     }
 
 
@@ -1484,6 +1517,10 @@ def build_diagnostic_recap_email(
         f"{held_count} Held for Sunday, {unsent_count} Unsent, {failed_count} Failed",
         f"QOD Bank Matches: {matched_q_count}/{len(active_q_keys)} matched "
         f"{'(Missing: ' + ', '.join(missing_q_keys) + ')' if missing_q_keys else '(100%)'}",
+        *[
+            f"  {k} not in bank. Closest bank question (NOT used): {extracted_pdf.get('closest_bank_q', {}).get(k) or 'none similar'}"
+            for k in missing_q_keys
+        ],
         f"Phone Muster:     {muster_summary}",
         f"Date Check:       {('MISMATCH — ' + date_warning) if date_warning else 'OK (PDF date matches URL slot)'}",
         "\nRECIPIENT BREAKDOWN:",
@@ -1570,6 +1607,12 @@ def build_diagnostic_recap_email(
             if matched
             else '<span style="color:#d97706; font-weight:700;">⚠️ Missing in qod_bank.json</span>'
         )
+        closest = None if matched else extracted_pdf.get("closest_bank_q", {}).get(k)
+        if closest:
+            status_pill += (
+                f'<div style="margin-top:4px; color:#64748b; font-size:11px;">Closest bank question '
+                f'(not used): {html.escape(closest)}</div>'
+            )
         q_diag_rows += f"""
         <tr>
           <td style="padding:6px 10px; border-bottom:1px solid #e2e8f0; font-weight:700; width:50px;">{k}</td>
