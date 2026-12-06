@@ -395,7 +395,7 @@ def parse_flight_or_sim_line(line: str, last_name: str) -> dict:
     elif len(names) == 1:
         device = rest[: names[0].start()].strip()
         matched_name = names[0].group(0).strip()
-        if last_name.lower() in matched_name.lower():
+        if re.search(rf"\b{surname_regex(last_name)}\b", matched_name, re.IGNORECASE):
             student = matched_name
             instructor = "Solo / None"
         else:
@@ -560,7 +560,7 @@ def parse_watch_or_duty_line(line: str, last_name: str) -> dict:
     student_entry = last_name
     other_personnel = []
     for n in names:
-        if re.match(rf"{re.escape(last_name)}\b", n, re.IGNORECASE):
+        if re.match(rf"{surname_regex(last_name)}\b", n, re.IGNORECASE):
             student_entry = n
         else:
             other_personnel.append(n)
@@ -642,6 +642,18 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
     }
 
 
+def surname_regex(last_name: str) -> str:
+    """
+    Regex for a surname that ignores spaces, hyphens and apostrophes between its letters,
+    so a sign-up of "Fiori Puyu", "FioriPuyu" or "Fiori-Puyu" matches whichever the PDF
+    prints (and "OBrien" matches "O'Brien").
+    """
+    letters = re.sub(r"[^A-Za-z]", "", last_name or "")
+    if not letters:
+        return re.escape((last_name or "").strip())
+    return r"[\s'\-]?".join(letters)
+
+
 def build_student_name_regex(last_name: str, first_name: str = "") -> re.Pattern:
     """
     Matches:
@@ -653,11 +665,11 @@ def build_student_name_regex(last_name: str, first_name: str = "") -> re.Pattern
     """
     clean_first = re.sub(r"[^A-Za-z]", "", first_name or "")
     if not clean_first:
-        return re.compile(rf"\b{re.escape(last_name)}\b", re.IGNORECASE)
+        return re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE)
 
     first_init = clean_first[0]
     pattern = (
-        rf"\b{re.escape(last_name)}"
+        rf"\b{surname_regex(last_name)}"
         rf"(?:"
         rf",\s*{re.escape(clean_first)}\b"
         rf"|,\s*{re.escape(first_init)}(?:\b|\.)"
@@ -677,10 +689,10 @@ def build_bare_list_name_regex(last_name: str, first_name: str = "") -> re.Patte
     """
     clean_first = re.sub(r"[^A-Za-z]", "", first_name or "")
     if not clean_first:
-        return re.compile(rf"\b{re.escape(last_name)}\b", re.IGNORECASE)
+        return re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE)
     first_init = clean_first[0]
     return re.compile(
-        rf"\b{re.escape(last_name)}\b(?!\s*,\s*(?!{re.escape(first_init)}\b)[A-Za-z]\b)",
+        rf"\b{surname_regex(last_name)}\b(?!\s*,\s*(?!{re.escape(first_init)}\b)[A-Za-z]\b)",
         re.IGNORECASE,
     )
 
