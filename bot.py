@@ -781,7 +781,29 @@ def surname_regex(last_name: str) -> str:
     return r"[\s'\-]?".join(letters)
 
 
-def build_student_name_regex(last_name: str, first_name: str = "") -> re.Pattern:
+class StudentNameMatcher:
+    """
+    Wraps a student-name regex so it never matches a name printed in ALL CAPS. CNATRA prints
+    instructors in capitals ("FITZWATER", "MAHAN, T, LT") and students in normal case
+    ("Hutchinson", "Baylor, S, ENS"); in the past PDFs no student was ever printed in all
+    caps. So a student who shares a surname with an instructor isn't handed the instructor's
+    lines (bare-name lists like "FORM BRIEFING LAB ... FITZWATER , Hutchinson, Fuller" carry no
+    initial to tell them apart otherwise).
+    """
+
+    def __init__(self, pattern: re.Pattern):
+        self.pattern = pattern
+
+    def search(self, text: str) -> re.Match | None:
+        for m in self.pattern.finditer(text):
+            surname_letters = re.sub(r"[^A-Za-z]", "", m.group(0).split(",")[0])
+            if len(surname_letters) >= 2 and surname_letters.isupper():
+                continue  # an instructor
+            return m
+        return None
+
+
+def build_student_name_regex(last_name: str, first_name: str = "") -> StudentNameMatcher:
     """
     Matches:
     - "Lastname, Firstname" (VT-2 full first name style, with optional #)
@@ -792,21 +814,21 @@ def build_student_name_regex(last_name: str, first_name: str = "") -> re.Pattern
     """
     clean_first = re.sub(r"[^A-Za-z]", "", first_name or "")
     if not clean_first:
-        return re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE)
+        return StudentNameMatcher(re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE))
 
     first_init = clean_first[0]
     pattern = (
-        rf"\b{surname_regex(last_name)}"
+        rf"\b{surname_regex(last_name)}\b"  # \b: "Martin" must not match "Martinez"
         rf"(?:"
         rf",\s*{re.escape(clean_first)}\b"
         rf"|,\s*{re.escape(first_init)}(?:\b|\.)"
         rf"|(?![,\s]+[A-Za-z])"
         rf")"
     )
-    return re.compile(pattern, re.IGNORECASE)
+    return StudentNameMatcher(re.compile(pattern, re.IGNORECASE))
 
 
-def build_bare_list_name_regex(last_name: str, first_name: str = "") -> re.Pattern:
+def build_bare_list_name_regex(last_name: str, first_name: str = "") -> StudentNameMatcher:
     """
     Matches a last name inside a bare comma-separated last-name list, e.g.
     "0800-1200: STANDBY (STUDENT READY ROOM) Luong (NAV4101) Dooley, Herman, Laurel, Manzo"
@@ -816,12 +838,12 @@ def build_bare_list_name_regex(last_name: str, first_name: str = "") -> re.Patte
     """
     clean_first = re.sub(r"[^A-Za-z]", "", first_name or "")
     if not clean_first:
-        return re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE)
+        return StudentNameMatcher(re.compile(rf"\b{surname_regex(last_name)}\b", re.IGNORECASE))
     first_init = clean_first[0]
-    return re.compile(
+    return StudentNameMatcher(re.compile(
         rf"\b{surname_regex(last_name)}\b(?!\s*,\s*(?!{re.escape(first_init)}\b)[A-Za-z]\b)",
         re.IGNORECASE,
-    )
+    ))
 
 
 def is_bare_name_list_line(line: str) -> bool:
