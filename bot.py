@@ -429,39 +429,83 @@ def parse_flight_or_sim_line(line: str, last_name: str) -> dict:
     }
 
 
-def parse_ground_block(lines: list[str]) -> dict:
-    combined = " ".join(lines)
-    m = re.match(r"^(\d{4}-\d{4})\s+(\S+)\s+(Room\s+\S+|\S+)\s+(.*)", combined)
-    if not m:
-        return {"raw": combined}
+# Ground Events table columns: default left edges (PDF points), refined from the header row
+GROUND_COLUMNS = ("time", "event", "location", "person", "instructor", "remarks")
+GROUND_HEADER_WORDS = ("Time", "Event", "Location", "Person", "Instructor", "Remarks")
+DEFAULT_GROUND_COL_STARTS = (0, 91, 161, 235, 393, 496)
+GROUND_SECTION_END_RE = re.compile(r"---|^LEAVE/TAD|SCHEDULES OFFICER|^Build Report by Go's")
 
-    time_range, event_code, location, remainder = m.groups()
-    start_t, end_t = time_range.split("-")
 
-    all_names = list(re.finditer(NAME_PATTERN, remainder))
-    instructor = "See PDF"
-    remarks = "None"
+def fix_mojibake(text: str) -> str:
+    """Repairs UTF-8 text that was decoded as cp1252 (e.g. 'â€“' -> '–') in the CNATRA PDFs."""
+    if "â" not in text and "Ã" not in text:
+        return text
+    try:
+        return text.encode("cp1252").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text.replace("â€“", "–").replace("â€”", "—").replace("â€™", "’")
 
-    upper_names = [
-        n for n in all_names if n.group(0).split(",")[0].strip().isupper()
-    ]
-    if upper_names:
-        inst_match = upper_names[-1]
-        instructor = inst_match.group(0).strip()
-        after_inst = remainder[inst_match.end() :].strip()
-        if after_inst:
-            remarks = after_inst
 
-    return {
-        "time": time_range,
-        "start": start_t,
-        "end": end_t,
-        "event": event_code,
-        "location": location,
-        "instructor": instructor,
-        "remarks": remarks,
-        "raw": combined,
-    }
+def parse_ground_table(rows: list[list[tuple]]) -> list[dict]:
+    """
+    Parses the 'Ground Events' table from rows of (x0, text) words. Cells wrap onto
+    several rows (student lists, long event titles) and the table can continue onto the
+    next page, so each word is placed by its x-position into
+    Time | Event | Location | Person | Instructor | Remarks, and wrapped rows are appended
+    to the event above. Rows with only a word in the Time column (CAI, Lab, MIL, RIOT,
+    Self Study...) are category headings for the events below them.
+    """
+    col_starts = list(DEFAULT_GROUND_COL_STARTS)
+    events = []
+    current = None
+    category = ""
+
+    for row in rows:
+        texts = [t for _, t in row]
+        if texts[:1] == ["Time"] and "Person" in texts:
+            found = {t: x for x, t in row if t in GROUND_HEADER_WORDS}
+            if all(h in found for h in GROUND_HEADER_WORDS[1:]):
+                col_starts = [0] + [found[h] - 4 for h in GROUND_HEADER_WORDS[1:]]
+            continue
+
+        cells = {c: [] for c in GROUND_COLUMNS}
+        for x, t in row:
+            col = next(c for c, start in reversed(list(zip(GROUND_COLUMNS, col_starts))) if x >= start)
+            cells[col].append(t)
+        time_text = " ".join(cells["time"])
+        others = any(cells[c] for c in GROUND_COLUMNS[1:])
+
+        if re.fullmatch(r"\d{4}-\d{4}", time_text):
+            current = {c: [] for c in GROUND_COLUMNS}
+            current["time"] = [time_text]
+            current["category"] = category
+            events.append(current)
+            for c in GROUND_COLUMNS[1:]:
+                current[c].extend(cells[c])
+        elif time_text and not others:
+            category = time_text
+            current = None
+        elif current is not None:
+            for c in GROUND_COLUMNS:
+                if c != "time":
+                    current[c].extend(cells[c])
+
+    parsed = []
+    for e in events:
+        time_range = e["time"][0]
+        start_t, end_t = time_range.split("-")
+        parsed.append({
+            "time": time_range,
+            "start": start_t,
+            "end": end_t,
+            "category": e["category"],
+            "event": fix_mojibake(" ".join(e["event"])) or "Ground Event",
+            "location": fix_mojibake(" ".join(e["location"])) or "See PDF",
+            "persons": " ".join(e["person"]),
+            "instructor": fix_mojibake(" ".join(e["instructor"])) or "None listed",
+            "remarks": fix_mojibake(" ".join(e["remarks"])) or "None",
+        })
+    return parsed
 
 
 def is_watch_or_duty_line(line: str) -> bool:
@@ -546,6 +590,8 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
     }
 
     pages_logical_lines = []
+    ground_rows = []
+    in_ground = False
     for page in doc:
         page_text = page.get_text("text")
         if "Build Report by Go's" in page_text:
@@ -557,10 +603,21 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
             y_key = round(w[1] / 3.0) * 3
             lines_by_y.setdefault(y_key, []).append(w)
 
-        logical_lines = [
-            " ".join(w[4] for w in sorted(lines_by_y[y], key=lambda item: item[0]))
-            for y in sorted(lines_by_y.keys())
-        ]
+        logical_lines = []
+        for y in sorted(lines_by_y.keys()):
+            row = [(w[0], w[4]) for w in sorted(lines_by_y[y], key=lambda item: item[0])]
+            line = " ".join(t for _, t in row)
+            # The Ground Events table is parsed by column (parse_ground_table) and kept out
+            # of the line-by-line parsing, which can't tell its wrapped cells apart.
+            if line == "Ground Events":
+                in_ground = True
+                continue
+            if in_ground and GROUND_SECTION_END_RE.search(line):
+                in_ground = False
+            if in_ground:
+                ground_rows.append(row)
+            else:
+                logical_lines.append(line)
         pages_logical_lines.append(logical_lines)
 
     # Phone muster is only shown for unscheduled weekday students when the schedule
@@ -579,6 +636,7 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
         "questions": questions,
         "answers": answers,
         "pages_lines": pages_logical_lines,
+        "ground_events": parse_ground_table(ground_rows),
         "phone_muster_required": bool(muster_lines),
         "muster_lines": muster_lines,
     }
@@ -686,40 +744,12 @@ def parse_student_schedule(extracted_pdf: dict, last_name: str, first_name: str 
     list_name_regex = build_bare_list_name_regex(last_name, first_name)
 
     for logical_lines in extracted_pdf["pages_lines"]:
-        current_ground_lines = []
-        in_ground_block = False
-
         for line in logical_lines:
-            if line.startswith("LEAVE/TAD:") and list_name_regex.search(line):
-                parsed["leave_tad"] = True
-
-            # Ground Event block start (excludes watch lines like '0730-1530 ASDO ...')
-            if re.match(
-                r"^\d{4}-\d{4}\s+(?!(?:ASDO|AFDO|SDO|ODO|CDO|FDO|DUTY|WATCH|STBY|STDBY|STANDBY)\b)[A-Z0-9]{3,}",
-                line,
-                re.IGNORECASE,
-            ):
-                if in_ground_block and name_regex.search(" ".join(current_ground_lines)):
-                    parsed["ground_events"].append(parse_ground_block(current_ground_lines))
-                in_ground_block = True
-                current_ground_lines = [line]
+            # LEAVE/TAD lists instructors by bare last name, never students, so it's ignored:
+            # matching it only flagged students who share an instructor's last name.
+            # ("leave_tad" stays in parsed, always False, so state fingerprints don't change.)
+            if line.startswith("LEAVE/TAD:"):
                 continue
-
-            if in_ground_block:
-                if (
-                    "---" in line
-                    or line.startswith("LEAVE/TAD")
-                    or "SCHEDULES OFFICER" in line
-                    or re.match(r"^\d{4}-\d{4}:", line)
-                    or is_watch_or_duty_line(line)
-                ):
-                    if name_regex.search(" ".join(current_ground_lines)):
-                        parsed["ground_events"].append(parse_ground_block(current_ground_lines))
-                    in_ground_block = False
-                    current_ground_lines = []
-                else:
-                    current_ground_lines.append(line)
-                    continue
 
             line_regex = list_name_regex if is_bare_name_list_line(line) else name_regex
             if line_regex.search(line):
@@ -730,9 +760,14 @@ def parse_student_schedule(extracted_pdf: dict, last_name: str, first_name: str 
                 elif not line.startswith("LEAVE/TAD:"):
                     parsed["duties_and_notes"].append(line)
 
-        if in_ground_block and name_regex.search(" ".join(current_ground_lines)):
-            parsed["ground_events"].append(parse_ground_block(current_ground_lines))
-
+    parsed["ground_events"] = sorted(
+        (
+            {k: v for k, v in g.items() if k != "persons"}
+            for g in extracted_pdf.get("ground_events", [])
+            if name_regex.search(g["persons"])
+        ),
+        key=lambda g: g["start"],
+    )
     return parsed
 
 
@@ -833,7 +868,8 @@ def build_plain_text_body(
             if "event" in g:
                 lines.append(
                     f"\n🎓 GROUND: {g['event']} ({g['location']})\n"
-                    f"   • Time:       {g['time']}\n"
+                    + (f"   • Type:       {g['category']}\n" if g.get("category") else "")
+                    + f"   • Time:       {g['time']}\n"
                     f"   • Instructor: {g['instructor']}\n"
                     f"   • Remarks:    {g['remarks']}"
                 )
@@ -1106,7 +1142,7 @@ def build_html_body(
                   <span style="font-size:10px; font-weight:700; opacity:0.8; margin-left:6px; text-transform:uppercase; letter-spacing:0.6px;">GROUND</span>
                 </td>
                 <td align="right">
-                  <span style="background:#0d9488; color:#ffffff; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700;">
+                  <span style="background:#0d9488; color:#ffffff; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap;">
                     {html.escape(g['location'])}
                   </span>
                 </td>
@@ -1118,6 +1154,10 @@ def build_html_body(
               <td width="32%" style="color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;">Time</td>
               <td style="color:#0f172a; font-weight:800; border-bottom:1px solid #f1f5f9;">{html.escape(g['time'])}</td>
             </tr>
+            {f"""<tr>
+              <td style="color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;">Type</td>
+              <td style="color:#0f172a; font-weight:700; border-bottom:1px solid #f1f5f9;">{html.escape(g['category'])}</td>
+            </tr>""" if g.get("category") else ""}
             <tr>
               <td style="color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;">Location</td>
               <td style="color:#0f172a; font-weight:700; border-bottom:1px solid #f1f5f9;">{html.escape(g['location'])}</td>
