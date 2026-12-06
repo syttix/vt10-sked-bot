@@ -19,7 +19,7 @@ On the form you'll need:
 
 Your first email arrives the next time a schedule is posted.
 
-**To change your email or unsubscribe:** submit the same form again. To unsubscribe, choose the unsubscribe option.
+**To change your email or unsubscribe:** submit the same form again. To unsubscribe, choose the unsubscribe option (either your name or your email address is enough to find you).
 
 ---
 
@@ -76,6 +76,7 @@ If you have anything on either weekend day (a flight, a watch, standby), you get
 - **Ground events:** event, type (lecture, CAI, lab, test, …), time, location and instructor
 - **Watches and standby:** time window, location and who you're on with
 - **Notes:** any other schedule line with your name in it
+- **Unscheduled tasking:** if you're unscheduled, any schedule note addressed to all unscheduled students (FOD walkdown, working party, …)
 - **Questions of the Day:** EOD, IOD, QOD, SOP and WOD, each with a study answer when SkedBot knows it. Answers come from a hand-built answer bank, so occasionally one shows as "Not in QOD bank yet". Always verify answers against the actual publications.
 
 ---

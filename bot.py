@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 from email.message import EmailMessage
 import urllib3
 import requests
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF (the old `import fitz` name is deprecated)
 
 # Suppress warnings when bypassing DoD SSL certificate verification
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -38,6 +38,9 @@ TZ = ZoneInfo("America/Chicago")
 # How long to hold a weekend-off student's Saturday email waiting for Sunday's PDF
 # (CNATRA has posted Sunday up to ~20 min after Saturday), to send one combined email.
 WEEKEND_HOLD_MINUTES = 90
+# Runs in a row that re-check an already-processed PDF because some student's email failed
+# (or the run died mid-roster). Capped so a dead address doesn't retry all night.
+MAX_SEND_ATTEMPTS = 4
 
 RANKS = r"(?:CIV|ENS|LTJG|LT|LCDR|CDR|CAPT|Capt|Maj|LtCol|Col|1stLt|2ndLt|2LT|CWO\d|ctr)"
 NAME_PATTERN = rf"[A-Za-z'\-]+,\s*[A-Za-z\.]+,\s*{RANKS}"
@@ -113,6 +116,9 @@ def student_schedule_fingerprint(parsed: dict) -> str:
     # For unscheduled students the phone-muster note decides their status, so it counts as theirs
     if not any(relevant.values()):
         relevant["phone_muster_required"] = parsed.get("phone_muster_required", False)
+        # Added only when present, so days without such lines keep their old fingerprints
+        if parsed.get("unscheduled_tasking"):
+            relevant["unscheduled_tasking"] = parsed["unscheduled_tasking"]
     blob = json.dumps(relevant, sort_keys=True, ensure_ascii=False)
     # Keyed so the public value can't be matched against fingerprints computed from the PDF
     return _keyed_hash("schedule", blob)
@@ -162,8 +168,12 @@ def load_roster(is_manual_test: bool) -> tuple[list[dict], dict]:
         try:
             resp = requests.get(ROSTER_CSV_URL, timeout=15)
             resp.raise_for_status()
-            diag["csv_fetch_ok"] = True
             reader = csv.DictReader(io.StringIO(resp.text))
+            headers = [h.strip().lower() for h in (reader.fieldnames or [])]
+            # A 200 that isn't the sheet (e.g. a Google sign-in page) has no name/email columns
+            if not any("last" in h for h in headers) or not any("mail" in h for h in headers):
+                raise ValueError("roster CSV is missing its last name / email columns")
+            diag["csv_fetch_ok"] = True
             for row in reader:
                 diag["raw_rows_processed"] += 1
                 norm_row = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
@@ -187,9 +197,14 @@ def load_roster(is_manual_test: bool) -> tuple[list[dict], dict]:
                 key = f"{last_name.lower()}_{first_name_clean.lower()}"
 
                 if "unsub" in action.lower() or "stop" in action.lower():
-                    if key in roster_by_key:
-                        roster_by_key.pop(key, None)
-                        diag["unsubscribed_count"] += 1
+                    # Match on name OR email, so a sign-up as "Cameron" can be undone as "C"
+                    gone = [
+                        k for k, v in roster_by_key.items()
+                        if k == key or v["email"].lower() == email.lower()
+                    ]
+                    for k in gone:
+                        roster_by_key.pop(k, None)
+                    diag["unsubscribed_count"] += len(gone)
                 else:
                     roster_by_key[key] = {
                         "last_name": last_name,
@@ -200,11 +215,15 @@ def load_roster(is_manual_test: bool) -> tuple[list[dict], dict]:
                     }
         except Exception as e:
             diag["error"] = str(e)
-            print(f"Warning: Failed to fetch ROSTER_CSV_URL: {e}")
+            # Only the exception type: the message can contain the (secret) sheet URL
+            print(f"ERROR: Failed to load the roster CSV: {type(e).__name__}")
+            # No fallback: emailing only the admin would mark the PDF as handled and the
+            # rest of the roster would never get it. The caller aborts the run instead.
+            return [], diag
 
     roster = list(roster_by_key.values())
 
-    if not roster:
+    if not roster and not ROSTER_CSV_URL:
         roster = [{
             "last_name": DEFAULT_LAST_NAME,
             "first_name": DEFAULT_FIRST_NAME,
@@ -233,10 +252,9 @@ def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str 
     if not norm_q:
         return None
 
+    # Same category only: matching across categories put e.g. the WOD "ACTION" definition
+    # under a QOD that merely contained the word ACTION.
     candidates = list(qod_bank.get(category, []))
-    for cat, items in qod_bank.items():
-        if cat != category:
-            candidates.extend(items)
 
     best_answer = None
     best_score = 0.0
@@ -509,11 +527,9 @@ def parse_ground_table(rows: list[list[tuple]]) -> list[dict]:
 
 
 def is_watch_or_duty_line(line: str) -> bool:
-    if re.search(WATCH_KEYWORDS_REGEX, line, re.IGNORECASE):
-        return True
-    if re.match(r"^\d{4}-\d{4}:", line):
-        return True
-    return False
+    # Timed notes lines ("0700-1100: FORM BRIEFING LAB ... Hutchinson, Fuller") are not
+    # watches unless they name one; they're shown as schedule notes instead.
+    return bool(re.search(WATCH_KEYWORDS_REGEX, line, re.IGNORECASE))
 
 
 def parse_watch_or_duty_line(line: str, last_name: str) -> dict:
@@ -604,9 +620,21 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
             lines_by_y.setdefault(y_key, []).append(w)
 
         logical_lines = []
+        flight_event_x = None  # x of the event code on the flight/sim row just added
         for y in sorted(lines_by_y.keys()):
             row = [(w[0], w[4]) for w in sorted(lines_by_y[y], key=lambda item: item[0])]
             line = " ".join(t for _, t in row)
+            # A flight/sim row's remarks (or event) cell can wrap onto the next row, e.g.
+            # "... VR1024 (1120L) A-G, NOTE A," then "TAC D" alone in the remarks column.
+            # Rejoin it so the student sees the whole remark.
+            if (
+                not in_ground and flight_event_x is not None and logical_lines
+                and row[0][0] >= flight_event_x - 10
+                and not re.match(r"^\d{4}", line)
+            ):
+                logical_lines[-1] += " " + line
+                continue
+            flight_event_x = None
             # The Ground Events table is parsed by column (parse_ground_table) and kept out
             # of the line-by-line parsing, which can't tell its wrapped cells apart.
             if line == "Ground Events":
@@ -618,7 +646,11 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
                 ground_rows.append(row)
             else:
                 logical_lines.append(line)
-        pages_logical_lines.append(logical_lines)
+                if re.match(r"^\d{4}\s+\d{4}\s+\d{4}\s", line):
+                    flight_event_x = next(
+                        (x for x, t in row if re.fullmatch(r"[A-Z]{2,4}\d{3,4}", t)), None
+                    )
+        pages_logical_lines.append(strip_header_and_signature(logical_lines, first_page=not pages_logical_lines))
 
     # Phone muster is only shown for unscheduled weekday students when the schedule
     # notes actually call for it (some days unscheduled students have other tasking).
@@ -631,6 +663,16 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
         and re.search(r"\bALL\s+UNSCHEDULED\s+STUDENTS\b", line, re.IGNORECASE)
     ]
 
+    # Other taskings for unscheduled students, e.g.
+    # "0800-1000: FOD WALKDOWN (FLIGHT LINE) All unscheduled students"
+    unscheduled_tasking = [
+        line
+        for logical_lines in pages_logical_lines
+        for line in logical_lines
+        if re.search(r"\bALL\s+UNSCHEDULED\s+STUDENTS\b", line, re.IGNORECASE)
+        and line not in muster_lines
+    ]
+
     return {
         "page_count": doc.page_count,
         "questions": questions,
@@ -639,7 +681,36 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
         "ground_events": parse_ground_table(ground_rows),
         "phone_muster_required": bool(muster_lines),
         "muster_lines": muster_lines,
+        "unscheduled_tasking": unscheduled_tasking,
     }
+
+
+def strip_header_and_signature(lines: list[str], first_page: bool) -> list[str]:
+    """
+    Drops lines that name people but are never anyone's tasking, so a student who shares
+    a surname with them doesn't get a bogus "note" on every schedule:
+    - Page 1 header + Questions of the Day, up to the DUTY/WATCH table
+      ("A. FORTIER NAS PENSACOLA, FL E. VALDEZ", QOD text like "...THE WING TANKS...")
+    - The signature block: "SCHEDULES OFFICER ..." and the names line under it
+    """
+    if first_page:
+        start = next((i for i, l in enumerate(lines) if l.startswith("DUTY/WATCH")), None)
+        if start is None:
+            start = next((i for i, l in enumerate(lines) if l.startswith("Questions:")), None)
+            start = start - 1 if start is not None else None
+        if start is not None:
+            lines = lines[start + 1:]
+    out = []
+    skip_next = False
+    for line in lines:
+        if skip_next:
+            skip_next = False
+            continue
+        if line.startswith("SCHEDULES OFFICER"):
+            skip_next = True
+            continue
+        out.append(line)
+    return out
 
 
 def surname_regex(last_name: str) -> str:
@@ -750,6 +821,7 @@ def parse_student_schedule(extracted_pdf: dict, last_name: str, first_name: str 
         "duties_and_notes": [],
         "leave_tad": False,
         "phone_muster_required": extracted_pdf.get("phone_muster_required", False),
+        "unscheduled_tasking": list(extracted_pdf.get("unscheduled_tasking", [])),
     }
 
     name_regex = build_student_name_regex(last_name, first_name)
@@ -853,6 +925,9 @@ def build_plain_text_body(
             lines.append("\nSTATUS: UNSCHEDULED — 0700-0800 Phone Muster required (ASDO 850-452-4669).")
         else:
             lines.append("\nSTATUS: UNSCHEDULED — See the schedule notes in the attached PDF.")
+        if parsed.get("unscheduled_tasking"):
+            lines.append("\nTASKING FOR ALL UNSCHEDULED STUDENTS:")
+            lines.extend(f"   • {t}" for t in parsed["unscheduled_tasking"])
     else:
         for f in parsed["flights_and_sims"]:
             icon = "🖥️ SIM" if f.get("is_sim") else "✈️ FLIGHT"
@@ -1005,6 +1080,17 @@ def build_html_body(
               </div>
             </div>
             """)
+
+    if not has_events and parsed.get("unscheduled_tasking"):
+        items = "".join(
+            f'<li style="margin:4px 0;">{html.escape(t)}</li>' for t in parsed["unscheduled_tasking"]
+        )
+        cards_html.append(f"""
+        <div style="background:#fff7ed; border:1px solid #fed7aa; border-left:5px solid #ea580c; border-radius:8px; padding:14px 18px; margin-top:12px; color:#9a3412;">
+          <div style="font-size:15px; font-weight:700; margin-bottom:4px;">Tasking for All Unscheduled Students</div>
+          <ul style="margin:0; padding-left:18px; font-size:14px; line-height:1.45;">{items}</ul>
+        </div>
+        """)
 
     for f in parsed["flights_and_sims"]:
         if "event" not in f:
@@ -1588,7 +1674,9 @@ def summarize_student_events(parsed: dict) -> str:
         parts.append("Note")
     if parsed["leave_tad"]:
         parts.append("LEAVE/TAD")
-    return ", ".join(parts) if parts else "Unscheduled"
+    if parts:
+        return ", ".join(parts)
+    return "Unscheduled + tasking" if parsed.get("unscheduled_tasking") else "Unscheduled"
 
 
 def main():
@@ -1602,6 +1690,10 @@ def main():
 
     # Fetch the live Google Sheet CSV whenever in normal mode OR force_diagnostic mode
     roster, roster_diag = load_roster(is_manual_test and not force_diagnostic)
+    if roster_diag["error"]:
+        # Retry on the next run rather than email a partial roster
+        print("Aborting run: roster could not be loaded. Nothing sent, state unchanged.")
+        sys.exit(1)
     target_dates = get_target_dates(now)
 
     print(f"Current Central Time: {now.strftime('%Y-%m-%d %H:%M %Z')}")
@@ -1672,24 +1764,35 @@ def main():
         date_entry = state.get(date_str)
         held_since = date_entry.get("held_since") if isinstance(date_entry, dict) else None
         reprocess = previous_hash == pdf_hash
-        if reprocess and not held_since and not is_manual_test and not force_diagnostic:
+        # Failed attempts on THIS pdf; a revised PDF starts the count over
+        send_failures = date_entry.get("send_failures", 0) if reprocess and isinstance(date_entry, dict) else 0
+        retry_due = 0 < send_failures < MAX_SEND_ATTEMPTS
+        if reprocess and not held_since and not retry_due and not is_manual_test and not force_diagnostic:
             print(f"[{date_str}] Already processed and unchanged (hash match). Skipping.")
             continue
+        if retry_due:
+            print(f"[{date_str}] Retrying students whose email failed (attempt {send_failures + 1}/{MAX_SEND_ATTEMPTS}).")
 
-        extracted_pdf = extract_pdf_lines(pdf_bytes, qod_bank)
-        is_weekend = target_dt.weekday() >= 5
-        students = {}
-        for student in roster:
-            parsed = parse_student_schedule(extracted_pdf, student["last_name"], student.get("first_name", ""))
-            skey = student_state_key(student["last_name"], student.get("first_name", ""))
-            fingerprint = student_schedule_fingerprint(parsed)
-            students[skey] = {
-                "parsed": parsed,
-                "status_tag": determine_schedule_status(parsed, is_weekend),
-                "fingerprint": fingerprint,
-                # No prior fingerprint (new subscriber, failed send, legacy state) -> treated as changed
-                "unchanged": prev_fingerprints.get(skey) == fingerprint,
-            }
+        try:
+            extracted_pdf = extract_pdf_lines(pdf_bytes, qod_bank)
+            is_weekend = target_dt.weekday() >= 5
+            students = {}
+            for student in roster:
+                parsed = parse_student_schedule(extracted_pdf, student["last_name"], student.get("first_name", ""))
+                skey = student_state_key(student["last_name"], student.get("first_name", ""))
+                fingerprint = student_schedule_fingerprint(parsed)
+                students[skey] = {
+                    "parsed": parsed,
+                    "status_tag": determine_schedule_status(parsed, is_weekend),
+                    "fingerprint": fingerprint,
+                    # No prior fingerprint (new subscriber, failed send, legacy state) -> treated as changed
+                    "unchanged": prev_fingerprints.get(skey) == fingerprint,
+                }
+        except Exception as e:
+            # One unparseable PDF shouldn't stop the other dates from going out
+            run_had_errors = True
+            print(f"[{date_str}] ERROR parsing PDF: {type(e).__name__}: {e}")
+            continue
         jobs.append({
             "slot_str": slot_str,
             "target_dt": target_dt,
@@ -1700,6 +1803,7 @@ def main():
             "is_update": (previous_hash is not None) and not reprocess,
             "reprocess": reprocess,
             "held_since": held_since,
+            "send_failures": send_failures,
             "date_warning": date_warning,
             "filename": f"VT-10_{date_str}_Frontpage.pdf",
             "prev_fingerprints": prev_fingerprints,
@@ -1737,11 +1841,17 @@ def main():
                 and now < hold_deadline
             )
             for skey, sat_info in sat_job["students"].items():
-                if sat_info["unchanged"] or sat_info["status_tag"] != "WEEKEND OFF":
+                if (
+                    sat_info["unchanged"] or sat_info["status_tag"] != "WEEKEND OFF"
+                    or sat_info["parsed"]["unscheduled_tasking"]
+                ):
                     continue
                 if sun_job is not None:
                     sun_info = sun_job["students"][skey]
-                    if not sun_info["unchanged"] and sun_info["status_tag"] == "WEEKEND OFF":
+                    if (
+                        not sun_info["unchanged"] and sun_info["status_tag"] == "WEEKEND OFF"
+                        and not sun_info["parsed"]["unscheduled_tasking"]
+                    ):
                         sat_job["decisions"][skey] = "combine"
                         sun_job["decisions"][skey] = "combined"
                 elif can_hold:
@@ -1836,7 +1946,10 @@ def main():
                     weekend_through_dt = sun_job["target_dt"] if combine else None
                     recipient_email = GMAIL_USER if is_manual_test else student["email"]
                     result_entry["email"] = recipient_email
-                    any_update = is_update or (combine and sun_job["is_update"])
+                    # [UPDATED] only for students who actually received an earlier version
+                    any_update = (is_update and skey in job["prev_fingerprints"]) or (
+                        combine and sun_job["is_update"] and skey in sun_job["prev_fingerprints"]
+                    )
                     prefix = "[TEST -> SkedBot Inbox] " if is_manual_test else ("[UPDATED] " if any_update else "")
                     if date_warning:
                         prefix += "[DATE CHECK] "
@@ -1916,6 +2029,10 @@ def main():
             if job["held_since"]:
                 # Some students are still held: re-check this PDF next run even though its hash matches
                 state[date_str]["held_since"] = job["held_since"]
+            if not students_loop_completed or any(r["error"] for r in delivery_results):
+                # Someone didn't get it: re-check this PDF next run (capped by MAX_SEND_ATTEMPTS).
+                # Students who were sent it are "unchanged" then and won't be emailed again.
+                state[date_str]["send_failures"] = job["send_failures"] + 1
             if date_warning:
                 # Remember the misfiled PDF on its slot (without touching that day's real
                 # record) so it isn't re-sent every run while it sits in the wrong slot.

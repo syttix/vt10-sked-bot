@@ -17,6 +17,11 @@ on:
         type: boolean
         default: false
 
+# Never run two checks at once (both would email the same new PDF)
+concurrency:
+  group: schedule-bot
+  cancel-in-progress: false
+
 jobs:
   check-schedule:
     runs-on: ubuntu-latest
