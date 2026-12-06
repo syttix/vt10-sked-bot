@@ -683,7 +683,7 @@ def extract_pdf_lines(pdf_bytes: bytes, qod_bank: dict) -> dict:
             if (
                 not in_ground and flight_event_x is not None and logical_lines
                 and row[0][0] >= flight_event_x - 10
-                and not re.match(r"^\d{4}", line)
+                and not re.match(r"^\d{4}(?:\s+\d{4}|-\d{4})", line)  # never swallow the next row
             ):
                 logical_lines[-1] += " " + line
                 continue
@@ -759,8 +759,10 @@ def strip_header_and_signature(lines: list[str], first_page: bool) -> list[str]:
     for line in lines:
         if skip_next:
             skip_next = False
-            continue
+            if re.fullmatch(r"(?:[A-Z]\.\s?[A-Za-z'\-]+\s*)+", line):
+                continue
         if line.startswith("SCHEDULES OFFICER"):
+            # The names line under it, e.g. "T. MAHAN R. SCHUSTER A. FORTIER" / "J.FITZWATER ..."
             skip_next = True
             continue
         out.append(line)
@@ -2022,15 +2024,16 @@ def main():
                         day_label += f" & {weekend_through_dt.strftime('%a %m/%d')}"
                     subject = f"{prefix}VT-10 Sked ({day_label} - {last_name}): {status_tag}"
 
-                    plain_body = build_plain_text_body(
-                        target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
-                    )
-                    html_body = build_html_body(
-                        target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
-                    )
                     extra = [(sun_job["pdf_bytes"], sun_job["filename"])] if combine else []
 
                     try:
+                        # Built inside the try: a rendering bug for one student fails only them
+                        plain_body = build_plain_text_body(
+                            target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
+                        )
+                        html_body = build_html_body(
+                            target_dt, parsed, any_update, filename, slot_str, date_warning, weekend_through_dt
+                        )
                         msg = build_email_message(
                             recipient_email, subject, plain_body, html_body, pdf_bytes, filename, extra
                         )
