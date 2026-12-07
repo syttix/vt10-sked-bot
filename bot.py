@@ -964,6 +964,22 @@ def weekend_pdf_filename(dt: datetime) -> str:
     return f"VT-10_{dt.strftime('%Y-%m-%d')}_Frontpage.pdf"
 
 
+def split_cai_events(ground_events: list[dict]) -> tuple[list[dict], list[dict]]:
+    """
+    Splits ground events into (classes, CAIs). CAIs (computer-aided instruction) are
+    self-paced modules, not classes with a show time, so the emails list them together in
+    one compact block instead of a full card each (a student can have 8+ in a day).
+    """
+    classes, cais = [], []
+    for g in ground_events:
+        (cais if g.get("category", "").upper() == "CAI" and "event" in g else classes).append(g)
+    return classes, cais
+
+
+def cai_time_span(cais: list[dict]) -> str:
+    return f"{min(c['start'] for c in cais)}-{max(c['end'] for c in cais)}"
+
+
 def build_plain_text_body(
     target_dt: datetime,
     parsed: dict,
@@ -1029,7 +1045,8 @@ def build_plain_text_body(
                 f"   • Raw Line:   {w['raw']}"
             )
 
-        for g in parsed["ground_events"]:
+        ground_classes, cais = split_cai_events(parsed["ground_events"])
+        for g in ground_classes:
             if "event" in g:
                 lines.append(
                     f"\n🎓 GROUND: {g['event']} ({g['location']})\n"
@@ -1040,6 +1057,12 @@ def build_plain_text_body(
                 )
             else:
                 lines.append(f"\n🎓 {g['raw']}")
+
+        if cais:
+            lines.append(
+                f"\n💻 CAIs ({len(cais)}) — computer-aided instruction, {cai_time_span(cais)}"
+            )
+            lines.extend(f"   • {c['event']:<10} {c['time']}  ({c['location']})" for c in cais)
 
         for d in parsed["duties_and_notes"]:
             lines.append(f"\nNOTE: {d}")
@@ -1303,7 +1326,8 @@ def build_html_body(
         </div>
         """)
 
-    for g in parsed["ground_events"]:
+    ground_classes, cais = split_cai_events(parsed["ground_events"])
+    for g in ground_classes:
         if "event" not in g:
             cards_html.append(f"<div style='padding:12px; background:#f1f5f9; border-radius:6px; margin-bottom:12px;'>{html.escape(g['raw'])}</div>")
             continue
@@ -1346,6 +1370,27 @@ def build_html_body(
               <td style="color:#64748b; font-weight:600;">Remarks</td>
               <td style="color:#334155;">{html.escape(g['remarks'])}</td>
             </tr>
+          </table>
+        </div>
+        """)
+
+    if cais:
+        cai_rows = "".join(
+            f"""<tr>
+              <td style="color:#0f172a; font-weight:700; padding:5px 4px; border-bottom:1px solid #f1f5f9;">{html.escape(c['event'])}</td>
+              <td style="color:#334155; padding:5px 4px; border-bottom:1px solid #f1f5f9;">{html.escape(c['time'])}</td>
+              <td style="color:#64748b; padding:5px 4px; border-bottom:1px solid #f1f5f9;">{html.escape(c['location'])}</td>
+            </tr>"""
+            for c in cais
+        )
+        cards_html.append(f"""
+        <div style="border:1px solid #e2e8f0; border-radius:10px; margin-bottom:16px; background:#f8fafc; padding:10px 14px;">
+          <div style="font-size:14px; font-weight:800; color:#334155;">
+            💻 CAIs ({len(cais)})
+            <span style="font-size:12px; font-weight:600; color:#64748b; margin-left:6px;">computer-aided instruction · {html.escape(cai_time_span(cais))}</span>
+          </div>
+          <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px; font-size:13px;">
+            {cai_rows}
           </table>
         </div>
         """)
@@ -1756,8 +1801,11 @@ def summarize_student_events(parsed: dict) -> str:
         parts.append(f"{label}:{f.get('event', 'EVT')}")
     for w in parsed["watches"]:
         parts.append(f"Watch:{w.get('watch_type', 'DUTY')}")
-    for g in parsed["ground_events"]:
+    ground_classes, cais = split_cai_events(parsed["ground_events"])
+    for g in ground_classes:
         parts.append(f"Gnd:{g.get('event', 'GND')}")
+    if cais:
+        parts.append(f"CAI x{len(cais)}")
     for _ in parsed["duties_and_notes"]:
         parts.append("Note")
     if parsed["leave_tad"]:
