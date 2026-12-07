@@ -1,35 +1,4 @@
 {
-  "2026-11-22": {
-    "pdf_hash": "64e8e2337b39c30763579e772f54deabf3dc82903a261e3abb1f9e31a1b82579",
-    "students": {
-      "0e6c05167e6cadf6": "82b01effe43ee59c",
-      "102f28225794563e": "82b01effe43ee59c",
-      "1b5318724a864bb8": "82b01effe43ee59c",
-      "1edf0e3e939e720d": "82b01effe43ee59c",
-      "2a9adbdcdec1483d": "82b01effe43ee59c",
-      "41ccdd00b081dd05": "82b01effe43ee59c",
-      "7b9d8dfae8fa4b16": "82b01effe43ee59c",
-      "80d4666cb008006d": "82b01effe43ee59c",
-      "8ee65a206453de4b": "82b01effe43ee59c",
-      "8fbeec9b58136b18": "82b01effe43ee59c",
-      "934a1c3e807d71d8": "82b01effe43ee59c",
-      "94a8ef2bcde7dcb5": "82b01effe43ee59c",
-      "952470bca84b5b9c": "82b01effe43ee59c",
-      "96cb94c10f0ec22c": "82b01effe43ee59c",
-      "96e1c4122a6c5677": "82b01effe43ee59c",
-      "a9e4fc500acce100": "82b01effe43ee59c",
-      "b63dd554234e5299": "82b01effe43ee59c",
-      "baa58484fa7826cf": "82b01effe43ee59c",
-      "bd7d5d0135dc9f6d": "82b01effe43ee59c",
-      "bddc6f37d7e6b544": "82b01effe43ee59c",
-      "c747ded0f4fc57e4": "82b01effe43ee59c",
-      "d1f65e22aa7db94d": "82b01effe43ee59c",
-      "dbbe69ed5b0e0389": "82b01effe43ee59c",
-      "f30caf4c2fefa271": "82b01effe43ee59c",
-      "f84a186f2492d783": "82b01effe43ee59c",
-      "fab3432a38a69115": "82b01effe43ee59c"
-    }
-  },
   "2026-11-23": {
     "pdf_hash": "88c26f6b506a76d2a20467dcebee7999484dac6593e256568a9f4a9c6586f055",
     "students": {
@@ -526,6 +495,45 @@
       "edb1d48d7e6521c8": "d5896afa0958ced7",
       "f30caf4c2fefa271": "ea1b62cbec1f8630",
       "f84a186f2492d783": "91b10b8442b32cc4",
+      "fab3432a38a69115": "ea1b62cbec1f8630"
+    }
+  },
+  "2026-12-08": {
+    "pdf_hash": "9256d65f64cf60f0cbe5dd4e7f7e185bba5b3bd783b3f871625409e9a200cf39",
+    "students": {
+      "05408d5a8c178763": "62ecfbebe745ac5b",
+      "0bf5ee94dfc459c0": "ea1b62cbec1f8630",
+      "0e6c05167e6cadf6": "ea1b62cbec1f8630",
+      "102f28225794563e": "2a7e63280ab379bb",
+      "1b5318724a864bb8": "41895b765a92c054",
+      "1edf0e3e939e720d": "69c7201af8c7b3dc",
+      "2a9adbdcdec1483d": "9efbd47ba3fa3af3",
+      "41ccdd00b081dd05": "07c96ec9f8c9dd19",
+      "572cc40cc142689a": "ea1b62cbec1f8630",
+      "5ac141254e4aa1c3": "69c7201af8c7b3dc",
+      "7b9d8dfae8fa4b16": "ea1b62cbec1f8630",
+      "80d4666cb008006d": "ea1b62cbec1f8630",
+      "8389bcf4ca757800": "183ced2304e812e6",
+      "8ee65a206453de4b": "69c7201af8c7b3dc",
+      "8f0732d1846e8ee7": "88f79f9d29c984a1",
+      "8fbeec9b58136b18": "a2c133607274d397",
+      "934a1c3e807d71d8": "f33464e823754b06",
+      "94a8ef2bcde7dcb5": "c55bec51197f697a",
+      "952470bca84b5b9c": "ea1b62cbec1f8630",
+      "96cb94c10f0ec22c": "69c7201af8c7b3dc",
+      "96e1c4122a6c5677": "8656ba44354a43cc",
+      "a9e4fc500acce100": "69c7201af8c7b3dc",
+      "abe464c0b6ea9661": "ea1b62cbec1f8630",
+      "b63dd554234e5299": "fb9ac7af35becd69",
+      "baa58484fa7826cf": "ea1b62cbec1f8630",
+      "bd7d5d0135dc9f6d": "69c7201af8c7b3dc",
+      "bddc6f37d7e6b544": "ea1b62cbec1f8630",
+      "c747ded0f4fc57e4": "69c7201af8c7b3dc",
+      "d1f65e22aa7db94d": "de1e1951763ccd02",
+      "dbbe69ed5b0e0389": "8656ba44354a43cc",
+      "edb1d48d7e6521c8": "6e935a70cc7fdf44",
+      "f30caf4c2fefa271": "dfb7845ab87fa1de",
+      "f84a186f2492d783": "2b71160e0ef1cd0d",
       "fab3432a38a69115": "ea1b62cbec1f8630"
     }
   }
