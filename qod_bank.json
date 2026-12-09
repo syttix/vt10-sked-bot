@@ -76,6 +76,10 @@
     {
       "q": "WHEN DOES STUDENT CREW DAY BEGIN? (COMTRAWINGSIXINST 3710.1)",
       "a": "[2-2.b] At first scheduled event or official duty of the day (e.g., grabbing flight gear from the paraloft). Total workday until completion of last event/debrief shall not exceed 12 hours."
+    },
+    {
+      "q": "WHAT IS THE STUDENT STANDBY POLICY? (TRARONTENINST 3710.1)",
+      "a": "Students shall be prepared and available to fly their scheduled standby event during the entire assigned standby window. No-shows or late recalls are considered un-officer-like conduct."
     }
   ],
   "EOD": [
@@ -222,10 +226,6 @@
       "a": "22.0 Volts."
     },
     {
-      "q": "WHAT IS THE STUDENT STANDBY POLICY? (TRARONTENINST 3710.1)",
-      "a": "Students shall be prepared and available to fly their scheduled standby event during the entire assigned standby window. No-shows or late recalls are considered un-officer-like conduct."
-    },
-    {
       "q": "NAME ONE CONDITION THAT WILL CAUSE THE AURAL LANDING GEAR POSITION WARNING TO ACTIVATE.",
       "a": "250 Hz tone (5x/sec) activates when ANY of the following exist:\n1. Gear handle not DOWN, PCL below ~87% N1, airspeed < 120 KIAS, and flaps UP or TO.\n2. All gear not indicating down & locked with flaps LDG.\n3. Weight on wheels (WOW) with gear handle not DOWN."
     }
@@ -331,7 +331,7 @@
     { "q": "JOKER", "a": "Pre-briefed fuel state above BINGO at which separation/bugout/event termination should begin." },
     { "q": "NO JOY", "a": "Aircrew does not have visual contact with the TARGET/BANDIT (opposite of TALLY), or comms could not be established." },
     { "q": "BLIND", "a": "No visual contact with friendly aircraft/wingman (opposite of VISUAL); deconflict altitudes immediately." },
-    { "q": "ATTACK(ING)", "a": "Informative call indicating aircraft are committed to air-to-surface delivery on a specific ground target (not for CAS)." },
+    { "q": "ATTACK", "a": "Informative call indicating aircraft are committed to air-to-surface delivery on a specific ground target (not for CAS)." },
     { "q": "ESO", "a": "Signifies that aircrew understands the order and will comply." },
     { "q": "PUSH", "a": "Directive to switch to designated frequency; no acknowledgement required." },
     { "q": "TALLY", "a": "Sighting of a target, bandit, landmark, or enemy position (opposite of NO JOY)." },
