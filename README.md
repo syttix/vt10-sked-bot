@@ -99,6 +99,7 @@ Trust the PDF. Then reply to the SkedBot email (the contact address is at the bo
 - Your name and email are kept in the private sign-up sheet and are used only to send you the schedule.
 - This repository is public. The only per-student data stored in it (`state.json`, which tracks what has already been sent) is **anonymized with a keyed hash**, so names can't be recovered from it.
 - Schedule PDFs are never committed to the repo.
+- If a schedule PDF ever carries a CUI or FOUO marking, SkedBot doesn't email it to anyone. It alerts only the maintainer.
 
 ---
 
@@ -109,11 +110,12 @@ Trust the PDF. Then reply to the SkedBot email (the contact address is at the bo
 
 - `bot.py` runs as a GitHub Actions workflow (`.github/workflows/schedule_bot.yml`), triggered about every 20 minutes.
 - For each target date it downloads `https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/!YYYY-MM-DD!VT-10!Frontpage.pdf` and parses it with PyMuPDF.
+- It checks the PDF for CUI / FOUO markings. A marked PDF is never emailed or attached anywhere. The SkedBot inbox gets a text-only alert (once per marked PDF) instead.
 - It checks that the date printed on the PDF matches the URL slot, then builds a per-student summary and emails each subscriber.
 - `state.json` stores, for each date, the PDF hash plus a per-student fingerprint (both HMAC-keyed). These are used to skip unchanged PDFs and to send `[UPDATED]` emails only to students whose part changed. The workflow commits it after every run.
 - `qod_bank.json` holds the Question of the Day answer bank, keyed by EOD / IOD / QOD / SOP / WOD.
 
-**Secrets:** `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `ROSTER_CSV_URL` (published CSV of the sign-up sheet), `SIGNUP_FORM_URL`, and optionally `STATE_HMAC_KEY`.
+**Secrets:** `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `ROSTER_CSV_URL` (published CSV of the sign-up sheet), `SIGNUP_FORM_URL`, and optionally `STATE_HMAC_KEY` (defaults to the Gmail app password; the bot refuses to run if the resulting key is empty or under 16 characters).
 
 **Manual runs** (Actions → VT-10 Schedule Bot → Run workflow):
 

@@ -46,6 +46,7 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           ROSTER_CSV_URL: ${{ secrets.ROSTER_CSV_URL }}
+          STATE_HMAC_KEY: ${{ secrets.STATE_HMAC_KEY }}
           SIGNUP_FORM_URL: ${{ secrets.SIGNUP_FORM_URL }}
           TEST_DATE: ${{ inputs.test_date }}
           TEST_STUDENT: ${{ inputs.test_student }}

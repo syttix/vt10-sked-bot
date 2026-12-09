@@ -30,7 +30,16 @@ GITHUB_REPO_URL = "https://github.com/syttix/vt10-sked-bot"
 # Secret key for anonymizing per-student data in the public state.json. A plain hash of a
 # name could be reversed by hashing every name on the (public) CNATRA PDF, so a keyed HMAC
 # is used instead. Defaults to the Gmail app password; set STATE_HMAC_KEY to decouple them.
-STATE_HMAC_KEY = (os.getenv("STATE_HMAC_KEY", "").strip() or GMAIL_APP_PASSWORD).encode("utf-8")
+# Never falls back to an empty or short key (a missing GitHub secret arrives as ""): with a
+# guessable key the hashes are reversible, so the bot refuses to run instead.
+_state_hmac_key = os.getenv("STATE_HMAC_KEY", "").strip() or GMAIL_APP_PASSWORD
+if len(_state_hmac_key) < 16:
+    sys.exit(
+        "ERROR: no usable key for anonymizing state.json (STATE_HMAC_KEY and GMAIL_APP_PASSWORD "
+        "are both missing or under 16 characters). Refusing to run, since state.json is public "
+        "and could be de-anonymized with a guessable key."
+    )
+STATE_HMAC_KEY = _state_hmac_key.encode("utf-8")
 
 STATE_FILE = "state.json"
 QOD_BANK_FILE = "qod_bank.json"
@@ -45,6 +54,13 @@ MAX_SEND_ATTEMPTS = 4
 RANKS = r"(?:CIV|ENS|LTJG|LT|LCDR|CDR|CAPT|Capt|Maj|LtCol|Col|1stLt|2ndLt|2LT|CWO\d|ctr)"
 NAME_PATTERN = rf"[A-Za-z'\-]+,\s*[A-Za-z\.]+,\s*{RANKS}"
 SIM_KEYWORDS = ("UTD", "OFT", "IFT", "VTD", "SIM", "MCS", "2B47", "2F198", "ACA")
+# Handling markings that mean the PDF must not be auto-emailed to personal inboxes
+CONTROL_MARKING_RES = (
+    re.compile(r"\bCUI\b"),
+    re.compile(r"\bFOUO\b"),
+    re.compile(r"\bFOR\s+OFFICIAL\s+USE\s+ONLY\b", re.IGNORECASE),
+    re.compile(r"\bCONTROLLED\s+UNCLASSIFIED\b", re.IGNORECASE),
+)
 WATCH_KEYWORDS_REGEX = r"\b(ASDO|AFDO|SDO|CDO|ODO|FDO|Duty\s+Officer|SUPER|WHEELS\s+WATCH|DUTY\s+DRIVER|Watches|STANDBY|STDBY|STBY|ADMIN\s+HOLD)\b"
 
 
@@ -383,6 +399,43 @@ def fetch_valid_pdf(date_str: str) -> bytes | None:
         return None
 
     return resp.content
+
+
+def find_control_markings(pdf_bytes: bytes) -> list[str]:
+    """
+    Returns any CUI / FOUO handling markings found in the PDF's text or metadata.
+    A marked PDF must not be auto-emailed to personal inboxes.
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    text = " ".join(page.get_text("text") for page in doc)
+    text += " " + " ".join(str(v) for v in (doc.metadata or {}).values() if v)
+    text = re.sub(r"\s+", " ", text)
+    found = []
+    for pattern in CONTROL_MARKING_RES:
+        m = pattern.search(text)
+        if m:
+            found.append(re.sub(r"\s+", " ", m.group(0)).upper())
+    return found
+
+
+def build_marking_alert_email(slot_str: str, markings: list[str]) -> EmailMessage:
+    """Alert to the SkedBot inbox only. The marked PDF is deliberately NOT attached."""
+    subject = f"[ACTION NEEDED] SkedBot held the {slot_str} schedule: {', '.join(markings)} marking found"
+    plain = (
+        f"The VT-10 front page PDF for {slot_str} contains a handling marking: {', '.join(markings)}.\n\n"
+        "SkedBot did NOT email it to anyone, and did not attach it here.\n"
+        "Students on the roster got nothing for this PDF. If CNATRA posts a revised, unmarked PDF, "
+        "SkedBot will send that one normally.\n\n"
+        f"Review it on CNATRA: {cnatra_pdf_url(slot_str)}\n\n"
+        "If CUI markings are going to be routine, SkedBot should stay off until its handling is "
+        "approved: disable the workflow in GitHub Actions."
+    )
+    html_body = (
+        "<div style='font-family:Arial,sans-serif; font-size:14px; color:#0f172a;'>"
+        + "".join(f"<p>{html.escape(p)}</p>" for p in plain.split("\n\n"))
+        + "</div>"
+    )
+    return build_email_message(GMAIL_USER, subject, plain, html_body)
 
 
 SCHEDULE_DATE_RE = re.compile(
@@ -1849,11 +1902,44 @@ def main():
     # Fetch every slot up front so a misfiled PDF can be checked against the slot it
     # actually belongs in before anything is emailed.
     fetched = []
+    slots_with_pdf = set()
     for slot_dt in target_dates:
-        pdf_bytes = fetch_valid_pdf(slot_dt.strftime("%Y-%m-%d"))
-        if pdf_bytes is not None:
-            fetched.append((slot_dt, pdf_bytes))
-    slots_with_pdf = {slot_dt.strftime("%Y-%m-%d") for slot_dt, _ in fetched}
+        slot_str = slot_dt.strftime("%Y-%m-%d")
+        pdf_bytes = fetch_valid_pdf(slot_str)
+        if pdf_bytes is None:
+            continue
+        slots_with_pdf.add(slot_str)
+
+        # CUI / FOUO CHECK: a marked PDF is never emailed to students (or attached anywhere).
+        # Only the SkedBot inbox gets a text-only alert, once per marked PDF.
+        markings = find_control_markings(pdf_bytes)
+        if markings:
+            pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+            print(f"[{slot_str}] HOLD: PDF carries a handling marking ({', '.join(markings)}). Not emailing it to anyone.")
+            slot_entry = state.get(slot_str)
+            slot_entry = dict(slot_entry) if isinstance(slot_entry, dict) else (
+                {"pdf_hash": slot_entry, "students": {}} if isinstance(slot_entry, str) else {}
+            )
+            live = not is_manual_test and not force_diagnostic
+            if live and slot_entry.get("marked_hash") == pdf_hash:
+                print(f"[{slot_str}] Marked PDF already reported. Skipping.")
+                continue
+            try:
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+                    smtp.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+                    smtp.send_message(build_marking_alert_email(slot_str, markings))
+                print(f"[{slot_str}] Sent marking alert to SkedBot inbox.")
+                diagnostic_sent = True
+                if live:
+                    slot_entry["marked_hash"] = pdf_hash
+                    state[slot_str] = slot_entry
+                    state_modified = True
+            except Exception as e:
+                run_had_errors = True
+                print(f"[{slot_str}] ERROR sending marking alert: {type(e).__name__}")
+            continue
+
+        fetched.append((slot_dt, pdf_bytes))
 
     jobs = []
     for slot_dt, pdf_bytes in fetched:
@@ -2192,7 +2278,9 @@ def main():
         print(f"[FORCE DIAGNOSTIC] Target dates not posted yet; falling back to latest known PDF ({latest_known_date}).")
         fallback_dt = datetime.strptime(latest_known_date, "%Y-%m-%d").replace(tzinfo=TZ)
         pdf_bytes = fetch_valid_pdf(latest_known_date)
-        if pdf_bytes:
+        if pdf_bytes and find_control_markings(pdf_bytes):
+            print(f"[{latest_known_date}] HOLD: PDF carries a handling marking; not attaching it to a diagnostic.")
+        elif pdf_bytes:
             pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
             extracted_pdf = extract_pdf_lines(pdf_bytes, qod_bank)
             filename = f"VT-10_{latest_known_date}_Frontpage.pdf"
