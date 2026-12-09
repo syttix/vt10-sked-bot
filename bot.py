@@ -264,10 +264,18 @@ QOD_STOPWORDS = frozenset(
     "A AN THE OF IS ARE AND OR FOR WITH AT BY BE WHAT WHEN WHICH HOW WHO WHERE "
     "SHALL MUST MAY CAN DOES DO IF THIS THAT AS IT ITS FROM".split()
 )  # TO / ON / IN are kept: "FLAPS TO", "PMU ON" mean something
+# Different spellings of the same word, so "PMU FAILURE" finds "PMU FAIL" and "MIN FUEL"
+# finds "MINIMUM FUEL". Only exact same-meaning forms belong here.
+QOD_WORD_FORMS = {
+    "FAILURE": "FAIL", "FAILURES": "FAIL", "FAILED": "FAIL",
+    "MINIMUM": "MIN", "MAXIMUM": "MAX",
+}
+# Phrases with no meaning of their own ("WEATHER REQUIREMENTS WITH REGARD TO FILING")
+QOD_FILLER_PHRASES_RE = re.compile(r"\b(?:WITH|IN) REGARDS? TO\b|\bREGARDING\b")
 # Words that flip a question's meaning; never allowed to be the one differing word
 QOD_CRITICAL_WORDS = frozenset(
-    "NOT NO NEVER MINIMUM MAXIMUM MIN MAX ABOVE BELOW BEFORE AFTER PRIOR DURING LEFT RIGHT "
-    "ON OFF IN OUT TO FAIL FAILURE EMERGENCY LOW HIGH".split()
+    "NOT NO NEVER MIN MAX ABOVE BELOW BEFORE AFTER PRIOR DURING LEFT RIGHT "
+    "ON OFF IN OUT TO FAIL EMERGENCY LOW HIGH".split()
 )
 # Near-match: long questions may differ by one ordinary word (a bank entry worded slightly
 # differently from the PDF). Tested leave-one-out over the bank with zero wrong answers.
@@ -283,9 +291,12 @@ def qod_content_words(text: str) -> list[str]:
     t = text.strip()
     while QOD_REF_TAG_RE.search(t):
         t = QOD_REF_TAG_RE.sub("", t)
+    t = normalize_q_text(t)
+    t = QOD_FILLER_PHRASES_RE.sub(" ", t)
     words = []
     skip_numbers = False
-    for w in normalize_q_text(t).split():
+    for w in t.split():
+        w = QOD_WORD_FORMS.get(w, w)
         if QOD_PUB_WORD_RE.match(w):
             skip_numbers = True
             continue
@@ -308,7 +319,9 @@ def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str 
     No answer beats a wrong one, so:
     - Exact: every meaningful word of the question appears in the bank question and vice
       versa (ignoring filler words, punctuation, reference tags and small typos in longer
-      words). TIRE vs ENGINE FAILURE DURING TAKEOFF never borrow each other's answer.
+      words, and treating FAIL/FAILURE, MIN/MINIMUM, MAX/MAXIMUM as the same word).
+      TIRE vs ENGINE FAILURE DURING TAKEOFF never borrow each other's answer.
+    - Alternate title: the question matches one whole part of a "PART A/PART B" bank title.
     - Near: a question of 5+ meaningful words may differ by ONE ordinary word on each side,
       never a meaning-flipping word (NOT, MINIMUM, ON/OFF, ...) or a number, and only if
       exactly one bank question qualifies.
@@ -319,6 +332,27 @@ def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str 
     if not q_words:
         return None
 
+    def all_words_match(c_words):
+        return (all(any(_qod_words_match(w, c) for c in c_words) for w in q_words)
+                and all(any(_qod_words_match(w, c) for w in q_words) for c in c_words))
+
+    # Exact first, across every bank question, so a full match always beats a half match
+    for item in qod_bank.get(category, []):
+        c_words = qod_content_words(item["q"])
+        if c_words and all_words_match(c_words):
+            return item["a"]
+    # A bank title with alternate names, "RAPID DECOMPRESSION/COCKPIT PRESSURE ALTITUDE
+    # EXCEEDS 18,000 FEET", also matches the PDF printing just one of them. Only when every
+    # part is 2+ meaningful words ("LOSS OF ICS/AUDIO" and "T/F" are not split), and only if
+    # exactly one bank question matches this way.
+    halves = set()
+    for item in qod_bank.get(category, []):
+        parts = [qod_content_words(p) for p in item["q"].split("/")]
+        if len(parts) > 1 and all(len(p) >= 2 for p in parts) and any(all_words_match(p) for p in parts):
+            halves.add(item["a"])
+    if len(halves) == 1:
+        return halves.pop()
+
     near = []
     for item in qod_bank.get(category, []):
         c_words = qod_content_words(item["q"])
@@ -326,8 +360,6 @@ def lookup_qod_answer(category: str, question_text: str, qod_bank: dict) -> str 
             continue
         q_unmatched = [w for w in q_words if not any(_qod_words_match(w, c) for c in c_words)]
         c_unmatched = [c for c in c_words if not any(_qod_words_match(w, c) for w in q_words)]
-        if not q_unmatched and not c_unmatched:
-            return item["a"]
         if (
             min(len(q_words), len(c_words)) >= QOD_NEAR_MATCH_MIN_WORDS
             and len(q_unmatched) <= 1 and len(c_unmatched) <= 1

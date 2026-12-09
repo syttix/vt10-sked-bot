@@ -218,7 +218,7 @@
       "a": "Basic Empty Weight: ~4,900 lbs; Max Takeoff Gross Weight: 6,500 lbs."
     },
     {
-      "q": "DO NOT CONNECT TO EXTERNAL POWER IF BATTERY VOLTAGE IS BELOW ____ VOLTS.",
+      "q": "DO NOT CONNECT EXTERNAL POWER IF BATTERY VOLTAGE IS BELOW ____ VOLTS.",
       "a": "22.0 Volts."
     },
     {
