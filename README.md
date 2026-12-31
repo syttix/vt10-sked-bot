@@ -14,7 +14,7 @@ Fill out the **SkedBot sign-up form**. The link is at the bottom of every SkedBo
 
 On the form you'll need:
 
-- **Last name and first name**, spelled the way they appear on the schedule. SkedBot finds you by matching names like `Hagemaster, C, ENS`, so a typo or a nickname means it won't find you.
+- **Last name and first name**, spelled the way they appear on the schedule. SkedBot finds you by matching names like `Hagemaster, C, ENS`, so a nickname or a misspelled sign-up means it won't find you. (If the *schedule* misspells your name, SkedBot usually still finds you; see `NAME CHECK` below.)
 - **The email address** where you want the schedule sent.
 
 Your first email arrives the next time a schedule is posted.
@@ -64,6 +64,12 @@ The word at the end tells you what kind of day you have:
 | `[UPDATED]` | The schedulers posted a revised PDF **and your part of it changed**. If a revision doesn't touch your events, you won't get another email. |
 | `[DATE CHECK]` | The PDF was posted in the wrong day's slot on CNATRA (for example, Monday's schedule uploaded as Saturday's). SkedBot sends it under the date printed **on the PDF** and adds a warning at the top. Double-check CNATRA when you see this. |
 
+### Warnings at the top of the body
+
+| Warning | Meaning |
+|---|---|
+| `⚠️ NAME CHECK` | The schedule prints a misspelling of your name (for example "Fernadez" for Fernandez), and SkedBot matched it to you as a likely typo. The warning names the exact spelling. Check the PDF that those lines are really yours. SkedBot stops treating a spelling as your typo as soon as there's evidence it's someone else (printed with a different initial, or next to your name), and never flags the same spelling for you on more than 3 days, so a classmate with a similar name can't keep setting it off. |
+
 ### Weekends
 
 If you're off **both** Saturday and Sunday, you get **one** email covering the whole weekend, with both PDFs attached, instead of two. If Sunday's schedule posts a bit after Saturday's, SkedBot holds your Saturday email briefly (up to about 90 minutes) to wait for it.
@@ -97,7 +103,7 @@ Trust the PDF. Then reply to the SkedBot email (the contact address is at the bo
 ## Privacy
 
 - Your name and email are kept in the private sign-up sheet and are used only to send you the schedule.
-- This repository is public. The only per-student data stored in it (`state.json`, which tracks what has already been sent) is **anonymized with a keyed hash**, so names can't be recovered from it.
+- This repository is public. The only per-student data stored in it (`state.json`, which tracks what has already been sent and which names appeared on recent schedules) is **anonymized with a keyed hash**, so names can't be recovered from it.
 - Schedule PDFs are never committed to the repo.
 - If a schedule PDF ever carries a CUI or FOUO marking, SkedBot doesn't email it to anyone. It alerts only the maintainer.
 
@@ -108,11 +114,22 @@ Trust the PDF. Then reply to the SkedBot email (the contact address is at the bo
 <details>
 <summary>How it works</summary>
 
-- `bot.py` runs as a GitHub Actions workflow (`.github/workflows/schedule_bot.yml`), triggered about every 20 minutes.
+- `bot.py` runs as a GitHub Actions workflow (`.github/workflows/schedule_bot.yml`), triggered about every 20 minutes. The code is in `skedbot/`:
+
+  | Module | Does |
+  |---|---|
+  | `runner.py` | One run: fetch → plan → weekend combining → deliver → record |
+  | `pdf.py` | Fetching the PDF, CUI/FOUO markings, and reading its layout (flight/sim and ground tables by column) |
+  | `names.py`, `history.py` | Finding a student's name on a line (initials, instructors in ALL CAPS, typo tolerance) and the name history that keeps typo matches safe |
+  | `schedule.py` | One student's day: flights, watches, ground events, notes, status |
+  | `qod.py` | Questions of the Day and the answer bank |
+  | `emails.py`, `recap.py`, `mail.py` | The student email, the diagnostic recap, sending |
+  | `roster.py`, `state.py`, `config.py` | Sign-up sheet, `state.json`, settings |
+
 - For each target date it downloads `https://www.cnatra.navy.mil/scheds/TW6/SQ-VT-10/!YYYY-MM-DD!VT-10!Frontpage.pdf` and parses it with PyMuPDF.
 - It checks the PDF for CUI / FOUO markings. A marked PDF is never emailed or attached anywhere. The SkedBot inbox gets a text-only alert (once per marked PDF) instead.
 - It checks that the date printed on the PDF matches the URL slot, then builds a per-student summary and emails each subscriber.
-- `state.json` stores, for each date, the PDF hash plus a per-student fingerprint (both HMAC-keyed). These are used to skip unchanged PDFs and to send `[UPDATED]` emails only to students whose part changed. The workflow commits it after every run.
+- `state.json` stores, for each date, the PDF hash plus a per-student fingerprint (both HMAC-keyed). These are used to skip unchanged PDFs and to send `[UPDATED]` emails only to students whose part changed. It also keeps a 60-day `name_history` (HMAC-keyed, see `skedbot/history.py`): which names were printed with which initials, which similar names appeared side by side, and which spellings were already matched as typos. A misspelling counts as a student's typo until that history shows it belongs to someone else, and for at most 3 days. Typo matching stays off until there are 14 days of history; the first run without it reads the previous 45 days of PDFs once. The workflow commits it after every run.
 - `qod_bank.json` holds the Question of the Day answer bank, keyed by EOD / IOD / QOD / SOP / WOD.
 
 **Secrets:** `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `ROSTER_CSV_URL` (published CSV of the sign-up sheet), `SIGNUP_FORM_URL`, and optionally `STATE_HMAC_KEY` (defaults to the Gmail app password; the bot refuses to run if the resulting key is empty or under 16 characters).
